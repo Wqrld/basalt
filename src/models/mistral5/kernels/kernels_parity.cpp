@@ -598,12 +598,12 @@ void test_batch_segs() {
     gdp_records(d_proj, ld, b_conv, b_ab, ABW, d_t, (int64_t) L * kRows * C, (int64_t) L * kRows * ABW, R, s, nullptr);
     bool same = true;
     const size_t on = (size_t) s.heads * kGdpV;
+    const auto bo = host(b_out, (size_t) R * on);
     for (int i = 0; i < nseg; ++i) {
         const int n = seg_rows[i];
-        same = same && host(a_out[i], n * on) == std::vector<float>(host(b_out, (size_t) R * on).begin() + row0[i] * on,
-                                                                      host(b_out, (size_t) R * on).begin() + row0[i + 1] * on);
-        same = same && host(a_win[i], (size_t) sf) == std::vector<float>(host(gwin[i], (size_t) 2 * sf).begin() + L * sf,
-                                                                          host(gwin[i], (size_t) 2 * sf).end());
+        const auto gw = host(gwin[i], (size_t) 2 * sf);
+        same = same && host(a_out[i], n * on) == std::vector<float>(bo.begin() + row0[i] * on, bo.begin() + row0[i + 1] * on);
+        same = same && host(a_win[i], (size_t) sf) == std::vector<float>(gw.begin() + L * sf, gw.end());
         const auto rc = host(rconv[i], (size_t) 2 * kRows * C), ra = host(rab[i], (size_t) 2 * kRows * ABW);
         const auto ri = host(rin[i], (size_t) 2 * kRows * C);
         same = same && host(a_conv[i], (size_t) n * C) == std::vector<float>(rc.begin() + L * kRows * C, rc.begin() + (L * kRows + n) * C);
