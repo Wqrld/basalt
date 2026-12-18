@@ -73,6 +73,7 @@ struct MtpWeights {
 
 class TierExperts;
 class PromptPath;
+struct BatchScratch;
 
 class Mistral5Model final : public model::LoadedModel {
 public:
@@ -100,6 +101,8 @@ public:
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     core::ExpertTier* tier() const { return tier_.get(); }
     TierExperts* experts() const { return experts_.get(); }
+    /// The sessions' shared batch scratch; null with one slot (no batch windows).
+    BatchScratch* batch() const { return batch_.get(); }
     /// The experts a prompt stages a layer (0: every expert is on the card) and the bytes of each slot.
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
@@ -139,6 +142,7 @@ private:
     int reserve_mib_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
+    std::unique_ptr<BatchScratch> batch_;
     float* tier_rows_ = nullptr;
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;

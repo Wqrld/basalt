@@ -5,6 +5,7 @@
 
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -38,6 +39,7 @@ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t
 Mistral5Model::Mistral5Model() = default;
 
 Mistral5Model::~Mistral5Model() {
+    batch_.reset();
     experts_.reset();   // its thread first, then the tier it reads
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
@@ -296,7 +298,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
     const int n_sessions = std::max(req.sessions, 1);
-    const uint64_t need = (uint64_t) n_sessions * session_bytes(g, want, kv_, mtp_) + vision_room;
+    const uint64_t need = (uint64_t) n_sessions * session_bytes(g, want, kv_, mtp_) + vision_room +
+                          (n_sessions > 1 ? batch_bytes(g, want) : 0);   // the batch windows' shared scratch
     reserve_mib_ = reserve.mib;
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
@@ -383,6 +386,10 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
     const int n_sessions = std::max(req.sessions, 1);
+    if (n_sessions > 1) {   // several slots: their windows batch on one shared scratch
+        batch_ = std::make_unique<BatchScratch>();
+        if (!batch_->init(*this, n_sessions, err)) return {model::Status::Error, "mistral5: " + err};
+    }
     for (int i = 0; i < n_sessions; ++i) {
         auto s = make_session(*this, err);
         if (!s) return {model::Status::Error, "mistral5: " + err};

@@ -13,6 +13,7 @@
 #include "basalt/core/head_draws.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
 
@@ -73,7 +74,28 @@ struct Drafts {
     int pending = 0;
 };
 
-class Session final : public model::ModelSession {
+/// What every session shares for its batch windows (the model holds one when it runs several slots): the forward's scratch
+/// of kRows rows, the head's rows, the segment table and the graphs. A batch runs on its leader's stream; every session's
+/// own state stays in the session and is reached through the segment table, so a graph serves any mix of sessions.
+class Session;
+struct BatchScratch {
+    Work w;
+    float* logits = nullptr;       // [kRows][V]
+    BatchSegs* d_segs = nullptr;   // device
+    BatchSegs* h_segs = nullptr;   // pinned
+    int32_t* h_io = nullptr;       // pinned: tokens [kRows], positions [kRows]
+    cudaEvent_t staged = nullptr;  // behind the last window's staging copies
+    model::BatchShared shared;
+    std::vector<void*> bufs;
+    std::vector<void*> pinned;
+    std::vector<Session*> members;     // the window in flight's sessions (batch_end)
+    ~BatchScratch();
+    bool init(const Mistral5Model& m, int slots, std::string& err);
+};
+/// The device bytes of the shared batch scratch for `context` positions.
+uint64_t batch_bytes(const Geometry& g, int64_t context);
+
+class Session final : public model::BatchSession {
 public:
     explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
     ~Session() override;
@@ -91,6 +113,10 @@ public:
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
+    // a batch window: the rows of several slots' windows, up to the decode scratch's kRows (session_batch.cpp)
+    int batch_rows() const override { return m_.batch() ? kRows : 0; }
+    model::Result draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
+                              int count) override;
     int max_verify_window() const override { return kRows; }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
@@ -118,6 +144,21 @@ public:
     int64_t idle_copy_limit() const override { return chunk_from(); }
     model::Result copy_idle_end(model::ModelSession& from, int64_t positions) override;
 
+protected:
+    // the hooks of the shared driver (model/batch_driver.hpp), session_batch.cpp
+    const char* batch_name() const override { return "mistral5"; }
+    int64_t batch_context() const override { return m_.context(); }
+    model::BatchShared& batch_shared() override { return m_.batch()->shared; }
+    cudaStream_t batch_stream() const override { return stream_; }
+    bool batch_key_per_seg() const override { return false; }    // the segments come from the device table
+    bool batch_key_sessions() const override { return false; }   // and so do every session's addresses
+    bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
+    bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
+    bool batch_forward(const model::BatchView& v, std::string& err) override;
+    void batch_take(const model::BatchView& v, int i) override;
+    const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
+    bool batch_end(std::optional<cudaError_t> synced) override;
+
 private:
     friend class PromptPath;
     static model::Result stale() {
@@ -135,12 +176,14 @@ private:
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize = true);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
-    void body(Work& w, int rows, int head, int64_t keys, bool window);
-    void gdp(Work& w, const BlockWeights& b, int rows, bool window);
+    /// `segs` (device): a batch window's segments, whose sessions' states the stateful layers read and write; its head
+    /// rows go to `logits`.
+    void body(Work& w, int rows, int head, int64_t keys, bool window, const BatchSegs* segs = nullptr, float* logits = nullptr);
+    void gdp(Work& w, const BlockWeights& b, int rows, bool window, const BatchSegs* segs = nullptr);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
-              float* out);
+              float* out, const BatchSegs* segs = nullptr, int layer = -1);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   bool keys_only);
+                   bool keys_only, const BatchSegs* segs = nullptr, int layer = -1);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
     void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out);
@@ -150,7 +193,7 @@ private:
     bool chunk(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, std::string& err);
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out);
-    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err);
+    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st = nullptr);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n);
@@ -181,6 +224,7 @@ private:
     Drafts ds_;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     cudaEvent_t stage_ev_[kStage] = {};
+    cudaEvent_t draft_ev_ = nullptr;          // behind this session's drafts (draft_batch orders the chains)
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;

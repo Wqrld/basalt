@@ -12,6 +12,7 @@
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
+#include <new>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -146,12 +147,58 @@ uint64_t session_bytes(const Geometry& g, int64_t context, KvFmt kv, bool mtp) {
     return sum + PromptPath::bytes(g, context) + (128ull << 20);   // and the graphs
 }
 
+uint64_t batch_bytes(const Geometry& g, int64_t context) {
+    uint64_t work = 0;
+    Work w;
+    work_layout(w, g, kRows, context, nullptr, &work);
+    return work + core::cuda_malloc_bytes((size_t) kRows * g.n_vocab * 4) + core::cuda_malloc_bytes(sizeof(BatchSegs));
+}
+
+BatchScratch::~BatchScratch() {
+    shared.graphs.clear();
+    if (staged) cudaEventDestroy(staged);
+    for (void* p : bufs) cudaFree(p);
+    for (void* p : pinned) cudaFreeHost(p);
+}
+
+bool BatchScratch::init(const Mistral5Model& m, int slots, std::string& err) {
+    const Geometry& g = m.geo();
+    shared.set_slots(slots);
+    if (g.sdsa_layers() > kSegSdsaMax) {
+        err = "more attention layers than a batch's segment table holds";
+        return false;
+    }
+    bool ok = work_layout(w, g, kRows, m.context(), &bufs, nullptr);
+    logits = (float*) core::device_take(bufs, (size_t) kRows * g.n_vocab * 4, ok);
+    d_segs = (BatchSegs*) core::device_take(bufs, sizeof(BatchSegs), ok);
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of device memory for the batch windows' scratch";
+        return false;
+    }
+    void* h = nullptr;
+    if (cudaHostAlloc(&h, sizeof(BatchSegs) + (size_t) 2 * kRows * 4, cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot pin the batch windows' staging";
+        return false;
+    }
+    pinned.push_back(h);
+    h_segs = new (h) BatchSegs();
+    h_io = (int32_t*) ((uint8_t*) h + sizeof(BatchSegs));
+    if (cudaEventCreateWithFlags(&staged, cudaEventDisableTiming) != cudaSuccess) {
+        err = "cannot create an event";
+        return false;
+    }
+    return true;
+}
+
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     m_.clear_active_prompt(prompt_);
     delete prompt_;
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
+    if (draft_ev_) cudaEventDestroy(draft_ev_);
     graphs_.clear();
     ds_.graphs.clear();
     for (void* p : bufs_) cudaFree(p);
@@ -181,6 +228,10 @@ bool Session::init(std::string& err) {
             err = "cannot create an event";
             return false;
         }
+    if (cudaEventCreateWithFlags(&draft_ev_, cudaEventDisableTiming) != cudaSuccess) {
+        err = "cannot create an event";
+        return false;
+    }
     if (!work_init(w_, kRows, err)) return false;
     bool ok = true;
     const auto a = [&](size_t b) { return alloc(b, ok); };
