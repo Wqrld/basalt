@@ -151,11 +151,17 @@ uint64_t batch_bytes(const Geometry& g, int64_t context) {
     uint64_t work = 0;
     Work w;
     work_layout(w, g, kRows, context, nullptr, &work);
-    return work + core::cuda_malloc_bytes((size_t) kRows * g.n_vocab * 4) + core::cuda_malloc_bytes(sizeof(BatchSegs));
+    const int64_t E = g.n_embd;
+    return work + core::cuda_malloc_bytes((size_t) kRows * g.n_vocab * 4) + 2 * core::cuda_malloc_bytes(sizeof(BatchSegs)) +
+           3 * core::cuda_malloc_bytes((size_t) kRows * E * 4) +
+           core::cuda_malloc_bytes((size_t) kMaxDrafts * kRows * bk::kLogprobStride * 4) +
+           core::cuda_malloc_bytes(bk::row_logprobs_scratch_floats(kRows, g.n_vocab) * 4) +
+           core::cuda_malloc_bytes((size_t) (2 * kMaxDrafts + 1) * kRows * 4) + (64ull << 20);   // and the graphs
 }
 
 BatchScratch::~BatchScratch() {
     shared.graphs.clear();
+    dgraphs.clear();
     if (staged) cudaEventDestroy(staged);
     for (void* p : bufs) cudaFree(p);
     for (void* p : pinned) cudaFreeHost(p);
@@ -171,12 +177,29 @@ bool BatchScratch::init(const Mistral5Model& m, int slots, std::string& err) {
     bool ok = work_layout(w, g, kRows, m.context(), &bufs, nullptr);
     logits = (float*) core::device_take(bufs, (size_t) kRows * g.n_vocab * 4, ok);
     d_segs = (BatchSegs*) core::device_take(bufs, sizeof(BatchSegs), ok);
+    const int64_t E = g.n_embd;
+    const auto f = [&](int64_t n) { return (float*) core::device_take(bufs, (size_t) n * 4, ok); };
+    dhin = f(kRows * E), dx = f(kRows * E), dres = f(kRows * E);
+    dlp = f((int64_t) kMaxDrafts * kRows * bk::kLogprobStride);
+    dlp_scr = f((int64_t) bk::row_logprobs_scratch_floats(kRows, g.n_vocab));
+    d_dio = (int32_t*) core::device_take(bufs, (size_t) (2 * kMaxDrafts + 1) * kRows * 4, ok);
+    d_dsegs = (BatchSegs*) core::device_take(bufs, sizeof(BatchSegs), ok);
     if (!ok) {
         cudaGetLastError();
         err = "out of device memory for the batch windows' scratch";
         return false;
     }
     void* h = nullptr;
+    if (cudaHostAlloc(&h, (size_t) (2 * kMaxDrafts + 1) * kRows * 4 + (size_t) kMaxDrafts * kRows * bk::kLogprobStride * 4 +
+                              sizeof(BatchSegs), cudaHostAllocDefault) != cudaSuccess) {
+        cudaGetLastError();
+        err = "cannot pin the batch drafts' staging";
+        return false;
+    }
+    pinned.push_back(h);
+    h_dsegs = new (h) BatchSegs();
+    h_dio = (int32_t*) ((uint8_t*) h + sizeof(BatchSegs));
+    h_dlp = (float*) (h_dio + (size_t) (2 * kMaxDrafts + 1) * kRows);
     if (cudaHostAlloc(&h, sizeof(BatchSegs) + (size_t) 2 * kRows * 4, cudaHostAllocDefault) != cudaSuccess) {
         cudaGetLastError();
         err = "cannot pin the batch windows' staging";

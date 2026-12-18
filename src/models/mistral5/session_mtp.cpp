@@ -67,6 +67,43 @@ void Session::draft_chain(int n) {
     }
 }
 
+// The chain of several slots (launches only, on the batch scratch): row i is slot i, step j at position dio[j][i] embeds
+// token dio[kMaxDrafts + j][i] beside its state (the slot's h_last for the first step, the block's own after) and runs
+// the block through each row's own MTP cache (the segment table's attention layer sdsa_layers()); the greedy picks go to
+// dio[kMaxDrafts + j + 1][i] and their log probabilities to dlp[j][i].
+void Session::draft_chain_batch(int rows, int steps, int64_t keys) {
+    const MtpWeights& mt = *m_.mtp();
+    BatchScratch& b = *m_.batch();
+    Work& w = b.w;
+    const int E = g_.n_embd, L = g_.sdsa_layers();
+    const float eps = g_.rms_eps;
+    const int64_t n = (int64_t) rows * E;
+    bk::SamplerParams greedy;
+    greedy.greedy = true;
+    greedy.temperature = 0.f;
+    for (int j = 0; j < steps; ++j) {
+        const int32_t* pos = b.d_dio + (size_t) j * kRows;
+        const int32_t* tok = b.d_dio + (size_t) (kMaxDrafts + j) * kRows;
+        int32_t* pick = b.d_dio + (size_t) (kMaxDrafts + j + 1) * kRows;
+        embed_rows(m_.embedding(), tok, rows, E, w.xa, stream_);
+        mtp_concat(w.xa, j == 0 ? b.dhin : w.hn, mt.enorm, mt.hnorm, eps, rows, E, w.ffh, stream_);
+        mx8(w, mt.eh, w.ffh, rows, b.dx);
+        bk::rms_norm_rows(b.dx, mt.moe.norm, rows, E, eps, w.xr, stream_);
+        bk::rms_norm_rows(b.dx, mt.attn_norm, rows, E, eps, w.xa, stream_);
+        sdsa(w, mt.sdsa, mtp_cache_, w.xa, rows, pos, keys, w.upd, b.d_dsegs, L);
+        add(b.dx, w.upd, b.dres, n, stream_);
+        bk::rms_norm_rows(b.dres, mt.ffn_norm, rows, E, eps, w.xf, stream_);
+        shared_expert(w, mt.moe, w.xf, rows, w.upd);
+        moe(w, mt.moe, w.xr, rows, true, w.routed);
+        add(w.routed, w.upd, w.upd, n, stream_);
+        add(w.upd, b.dres, w.upd, n, stream_);
+        bk::rms_norm_rows(w.upd, mt.norm, rows, E, eps, w.hn, stream_);
+        mx8(w, m_.head(), w.hn, rows, b.logits);
+        bk::sample_tokens(b.logits, rows, g_.n_vocab, nullptr, 0, greedy, pick, stream_);
+        bk::row_logprobs(b.logits, rows, g_.n_vocab, pick, 0, b.dlp + (size_t) j * kRows * bk::kLogprobStride, b.dlp_scr, stream_);
+    }
+}
+
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     ds_.pending = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};

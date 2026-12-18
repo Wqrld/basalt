@@ -89,6 +89,15 @@ struct BatchScratch {
     std::vector<void*> bufs;
     std::vector<void*> pinned;
     std::vector<Session*> members;     // the window in flight's sessions (batch_end)
+    // the drafts of several slots in one chain (draft_batch): a row a slot, each with its own MTP cache
+    float *dhin = nullptr, *dx = nullptr, *dres = nullptr, *dlp = nullptr, *dlp_scr = nullptr;   // [kRows][..]
+    int32_t* d_dio = nullptr;          // positions [kMaxDrafts][kRows], tokens [kMaxDrafts + 1][kRows]
+    int32_t* h_dio = nullptr;          // pinned, the same
+    float* h_dlp = nullptr;            // pinned [kMaxDrafts][kRows][kLogprobStride]
+    BatchSegs* d_dsegs = nullptr;      // device: the chain's segments (a row each)
+    BatchSegs* h_dsegs = nullptr;      // pinned
+    std::map<uint64_t, core::CapturedGraph> dgraphs;   // by rows, steps and keys' bound
+    std::set<uint64_t> ddirect;
     ~BatchScratch();
     bool init(const Mistral5Model& m, int slots, std::string& err);
 };
@@ -197,6 +206,8 @@ private:
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
     void draft_chain(int n);
+    /// The batched chain (launches only): `steps` drafts of `rows` slots on the batch scratch.
+    void draft_chain_batch(int rows, int steps, int64_t keys);
 
     Mistral5Model& m_;
     const Geometry& g_;
