@@ -5,6 +5,7 @@
 //   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise), gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
+//   5. batch windows: the segment kernels over several conversations, bitwise each conversation alone
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -539,6 +540,156 @@ void test_vision() {
         cudaFree(x);
 }
 
+// ---- 5. batch windows: several conversations in one call, bitwise each conversation alone ----------------------------
+BatchSegs* dev_segs(const BatchSegs& h) {
+    BatchSegs* p = nullptr;
+    cudaMalloc(&p, sizeof(BatchSegs));
+    cudaMemcpy(p, &h, sizeof(BatchSegs), cudaMemcpyHostToDevice);
+    return p;
+}
+
+void test_batch_segs() {
+    const int nseg = 3;
+    const int seg_rows[nseg] = {3, 1, 4};
+    int row0[nseg + 1] = {0};
+    for (int i = 0; i < nseg; ++i) row0[i + 1] = row0[i] + seg_rows[i];
+    const int R = row0[nseg];
+    BatchSegs t;
+    t.n = nseg;
+    for (int i = 0; i <= nseg; ++i) t.row0[i] = row0[i];
+    for (int i = 0; i < nseg; ++i)
+        for (int r = row0[i]; r < row0[i + 1]; ++r) t.seg[r] = i;
+
+    // the DeltaProduct: layer 1 of 2 in each conversation's arrays, so the offsets are exercised
+    GdpShape s;
+    s.heads = 4;
+    const int C = s.conv_cols(), ABW = s.heads * (1 + s.n), L = 1;
+    const int64_t ld = C + 64, sf = (int64_t) s.heads * kGdpV * kGdpK, cst = (int64_t) (s.conv - 1) * C;
+    auto proj = rnd((size_t) R * ld, -1, 1, 71), w = rnd((size_t) C * s.conv, -0.5f, 0.5f, 72);
+    auto ab = rnd((size_t) R * ABW, -2, 2, 73), alog = rnd(s.heads, -1, 1, 74), dtb = rnd(s.heads, -1, 1, 75);
+    float *d_proj = dev(proj), *d_w = dev(w), *d_al = dev(alog), *d_dt = dev(dtb);
+    std::vector<float*> gs(nseg), gwin(nseg), gconv(nseg), rin(nseg), rconv(nseg), rab(nseg);
+    std::vector<float*> a_win(nseg), a_conv(nseg), a_ab(nseg), a_out(nseg);
+    for (int i = 0; i < nseg; ++i) {
+        gs[i] = dev(rnd((size_t) 2 * sf, -0.2f, 0.2f, 80 + i));
+        gconv[i] = dev(rnd((size_t) 2 * cst, -1, 1, 90 + i));
+        gwin[i] = zeros<float>((size_t) 2 * sf);
+        rin[i] = zeros<float>((size_t) 2 * kRows * C), rconv[i] = zeros<float>((size_t) 2 * kRows * C);
+        rab[i] = zeros<float>((size_t) 2 * kRows * ABW);
+        t.gs[i] = gs[i], t.gs_win[i] = gwin[i], t.gconv[i] = gconv[i], t.rec_in[i] = rin[i], t.rec_conv[i] = rconv[i], t.rec_ab[i] = rab[i];
+        // alone: the session's window path (inputs copied to the records, convolution, prep and scan there)
+        const int n = seg_rows[i];
+        float* in = zeros<float>((size_t) n * C);
+        cudaMemcpy2D(in, (size_t) C * 4, d_proj + (size_t) row0[i] * ld, (size_t) ld * 4, (size_t) C * 4, (size_t) n, cudaMemcpyDeviceToDevice);
+        a_conv[i] = zeros<float>((size_t) n * C);
+        a_ab[i] = dev(std::vector<float>(ab.begin() + (size_t) row0[i] * ABW, ab.begin() + (size_t) row0[i + 1] * ABW));
+        a_win[i] = zeros<float>((size_t) sf);
+        a_out[i] = zeros<float>((size_t) n * s.heads * kGdpV);
+        gdp_conv(in, C, d_w, gconv[i] + L * cst, n, s, a_conv[i], nullptr);
+        gdp_prep(a_conv[i], a_ab[i], ABW, d_al, d_dt, n, s, nullptr);
+        gdp_scan(a_conv[i], a_ab[i], ABW, gs[i] + L * sf, a_win[i], n, s, a_out[i], nullptr);
+        cudaFree(in);
+    }
+    BatchSegs* d_t = dev_segs(t);
+    float *b_conv = zeros<float>((size_t) R * C), *b_ab = dev(ab), *b_out = zeros<float>((size_t) R * s.heads * kGdpV);
+    gdp_conv_segs(d_proj, ld, d_w, d_t, L * cst, R, s, b_conv, nullptr);
+    gdp_prep(b_conv, b_ab, ABW, d_al, d_dt, R, s, nullptr);
+    gdp_scan_segs(b_conv, b_ab, ABW, d_t, L * sf, R, s, b_out, nullptr);
+    gdp_records(d_proj, ld, b_conv, b_ab, ABW, d_t, (int64_t) L * kRows * C, (int64_t) L * kRows * ABW, R, s, nullptr);
+    bool same = true;
+    const size_t on = (size_t) s.heads * kGdpV;
+    for (int i = 0; i < nseg; ++i) {
+        const int n = seg_rows[i];
+        same = same && host(a_out[i], n * on) == std::vector<float>(host(b_out, (size_t) R * on).begin() + row0[i] * on,
+                                                                      host(b_out, (size_t) R * on).begin() + row0[i + 1] * on);
+        same = same && host(a_win[i], (size_t) sf) == std::vector<float>(host(gwin[i], (size_t) 2 * sf).begin() + L * sf,
+                                                                          host(gwin[i], (size_t) 2 * sf).end());
+        const auto rc = host(rconv[i], (size_t) 2 * kRows * C), ra = host(rab[i], (size_t) 2 * kRows * ABW);
+        const auto ri = host(rin[i], (size_t) 2 * kRows * C);
+        same = same && host(a_conv[i], (size_t) n * C) == std::vector<float>(rc.begin() + L * kRows * C, rc.begin() + (L * kRows + n) * C);
+        same = same && host(a_ab[i], (size_t) n * ABW) ==
+                           std::vector<float>(ra.begin() + L * kRows * ABW, ra.begin() + (L * kRows + n) * ABW);
+        for (int r = 0; r < n; ++r)
+            same = same && std::equal(ri.begin() + (L * kRows + r) * C, ri.begin() + (L * kRows + r + 1) * C,
+                                      proj.begin() + (size_t) (row0[i] + r) * ld);
+    }
+    expect(same, "gdp segments: conv, scan, states and records bitwise each conversation alone");
+
+    // the sparse MQA: each conversation's cache holds its own history; a window's rows at its next positions
+    for (KvFmt fmt : {KvFmt::Fp8, KvFmt::Int8}) {
+        const int heads = 16, D = kSdsaHeadDim, ih = 4, topk = 64, LA = 2;
+        const int hist_len[nseg] = {300, 40, 170};
+        const int64_t kld = 2 * D + 32, P = 512;
+        std::vector<int32_t> pos(R);
+        for (int i = 0; i < nseg; ++i)
+            for (int r = 0; r < seg_rows[i]; ++r) pos[(size_t) row0[i] + r] = hist_len[i] + r;
+        int32_t* d_pos = dev(pos);
+        auto wkv = rnd((size_t) R * kld, -3, 3, 101), wkw = rnd((size_t) R * (kIdxDim + ih), -2, 2, 102);
+        auto wiq = rnd((size_t) R * ih * kIdxDim, -2, 2, 103), q = rnd((size_t) R * heads * D, -1, 1, 104);
+        auto kn = rnd(kIdxDim, 0.5f, 1.5f, 105), kb = rnd(kIdxDim, -0.1f, 0.1f, 106);
+        float *d_wkv = dev(wkv), *d_wkw = dev(wkw), *d_wiq = dev(wiq), *d_q = dev(q), *d_kn = dev(kn), *d_kb = dev(kb);
+        BatchSegs ts = t;
+        std::vector<SdsaCache> ca(nseg), cb(nseg);
+        std::vector<std::vector<float>> a_att(nseg);
+        for (int i = 0; i < nseg; ++i) {
+            const int H = hist_len[i];
+            auto hkv = rnd((size_t) H * kld, -3, 3, 110 + i), hkw = rnd((size_t) H * (kIdxDim + ih), -2, 2, 120 + i);
+            auto hiq = rnd((size_t) H * ih * kIdxDim, -2, 2, 130 + i);
+            std::vector<int32_t> hp(H);
+            std::iota(hp.begin(), hp.end(), 0);
+            float *d_hkv = dev(hkv), *d_hkw = dev(hkw), *d_hiq = dev(hiq), *junk_qf = zeros<float>((size_t) H * ih * kIdxDim),
+                  *junk_qw = zeros<float>((size_t) H * ih);
+            int32_t* d_hp = dev(hp);
+            for (SdsaCache* c : {&ca[i], &cb[i]}) {
+                c->fmt = fmt;
+                c->kv = zeros<uint8_t>((size_t) P * kv_row_bytes(fmt));
+                c->idx = zeros<uint8_t>((size_t) P * kIdxRowBytes);
+                kv_store(d_hkv, d_hkv + D, kld, d_hp, H, *c, nullptr);
+                idx_prepare(d_hiq, d_hkw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_hp, H, ih, 0.125f, *c, junk_qf, junk_qw, nullptr);
+            }
+            ts.kv[LA][i] = cb[i].kv, ts.idx[LA][i] = cb[i].idx;
+            // alone: the conversation's rows through its own cache, the keys' bound its own
+            const int n = seg_rows[i], r0 = row0[i];
+            const int64_t keys = std::max<int64_t>(128, (int64_t) (H + n));
+            float *qf = zeros<float>((size_t) n * ih * kIdxDim), *qw = zeros<float>((size_t) n * ih);
+            float* sc = zeros<float>((size_t) n * keys);
+            int32_t* sel = zeros<int32_t>((size_t) n * topk);
+            float* att = zeros<float>((size_t) n * heads * D);
+            void* scr = zeros<uint8_t>(attn_scratch_bytes(n, heads, topk, keys));
+            kv_store(d_wkv + (size_t) r0 * kld, d_wkv + (size_t) r0 * kld + D, kld, d_pos + r0, n, ca[i], nullptr);
+            idx_prepare(d_wiq + (size_t) r0 * ih * kIdxDim, d_wkw + (size_t) r0 * (kIdxDim + ih), kIdxDim + ih, d_kn, d_kb, 1e-6f,
+                        d_pos + r0, n, ih, 0.125f, ca[i], qf, qw, nullptr);
+            idx_scores(qf, qw, d_pos + r0, n, ih, topk, ca[i], keys, sc, keys, nullptr);
+            idx_topk(sc, keys, d_pos + r0, n, topk, keys, sel, nullptr);
+            sdsa_attend(d_q + (size_t) r0 * heads * D, (int64_t) heads * D, d_pos + r0, sel, n, heads, topk, 0.0625f, ca[i], keys, scr,
+                        att, nullptr);
+            a_att[i] = host(att, (size_t) n * heads * D);
+        }
+        BatchSegs* d_ts = dev_segs(ts);
+        const int64_t keys = P;
+        float *qf = zeros<float>((size_t) R * ih * kIdxDim), *qw = zeros<float>((size_t) R * ih), *sc = zeros<float>((size_t) R * keys);
+        int32_t* sel = zeros<int32_t>((size_t) R * topk);
+        float* att = zeros<float>((size_t) R * heads * D);
+        void* scr = zeros<uint8_t>(attn_scratch_bytes(R, heads, topk, keys));
+        kv_store_segs(d_wkv, d_wkv + D, kld, d_pos, R, d_ts, LA, fmt, nullptr);
+        idx_prepare_segs(d_wiq, d_wkw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_pos, R, ih, 0.125f, d_ts, LA, qf, qw, nullptr);
+        idx_scores_segs(qf, qw, d_pos, R, ih, topk, d_ts, LA, keys, sc, keys, nullptr);
+        idx_topk(sc, keys, d_pos, R, topk, keys, sel, nullptr);
+        sdsa_attend_segs(d_q, (int64_t) heads * D, d_pos, sel, R, heads, topk, 0.0625f, d_ts, LA, fmt, keys, scr, att, nullptr);
+        const auto batt = host(att, (size_t) R * heads * D);
+        bool ok = true;
+        for (int i = 0; i < nseg; ++i) {
+            const size_t w = (size_t) heads * D;
+            ok = ok && a_att[i] == std::vector<float>(batt.begin() + row0[i] * w, batt.begin() + row0[i + 1] * w);
+            ok = ok && host(ca[i].kv, (size_t) P * kv_row_bytes(fmt)) == host(cb[i].kv, (size_t) P * kv_row_bytes(fmt));
+            ok = ok && host(ca[i].idx, (size_t) P * kIdxRowBytes) == host(cb[i].idx, (size_t) P * kIdxRowBytes);
+        }
+        expect(ok, fmt == KvFmt::Fp8 ? "sdsa segments (fp8): caches and attention bitwise each conversation alone"
+                                     : "sdsa segments (int8): caches and attention bitwise each conversation alone");
+    }
+    std::printf("batch segments: checked\n");
+}
+
 }  // namespace
 
 int main() {
@@ -553,6 +704,7 @@ int main() {
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
         test_vision();
+        test_batch_segs();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;

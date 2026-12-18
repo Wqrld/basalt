@@ -156,6 +156,55 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream);
 
+// ---- a batch window: the rows of several conversations in one call ----------------------------------------------------
+
+/// The sparse attention layers a segment table holds (the model's and the MTP block's).
+constexpr int kSegSdsaMax = 16;
+/// A batch window's segments (device memory, staged before each window): segment i is rows row0[i] .. row0[i + 1] - 1 of
+/// one conversation at consecutive positions, and the addresses of that conversation's state. The state pointers are the
+/// bases of a session's arrays; a call adds its layer's offset. Rows past row0[n] and segments past n are not read.
+struct BatchSegs {
+    int32_t n = 0;
+    int32_t row0[kRows + 1] = {};
+    int32_t seg[kRows] = {};                      ///< each row's segment
+    float* gs[kRows] = {};                        ///< kept DeltaProduct states [layer][heads][kGdpV][kGdpK]
+    float* gs_win[kRows] = {};                    ///< the states after a window's last row, same layout
+    float* gconv[kRows] = {};                     ///< convolution histories [layer][conv - 1][conv_cols]
+    float* rec_in[kRows] = {};                    ///< a window's records [layer][kRows][conv_cols]
+    float* rec_conv[kRows] = {};                  ///< [layer][kRows][conv_cols]
+    float* rec_ab[kRows] = {};                    ///< [layer][kRows][heads * (1 + n)]
+    uint8_t* kv[kSegSdsaMax][kRows] = {};         ///< each attention layer's cache rows by position
+    uint8_t* idx[kSegSdsaMax][kRows] = {};        ///< and its indexer keys
+};
+
+/// gdp_conv over a batch window: each segment's first rows read the history at segs->gconv[seg] + state_off.
+void gdp_conv_segs(const float* proj, int64_t ld, const float* w, const BatchSegs* segs, int64_t state_off, int rows,
+                   const GdpShape& s, float* out, void* stream);
+/// gdp_scan over a batch window: each segment's rows in order from segs->gs[seg] + state_off, its state after its last row
+/// into segs->gs_win[seg] + state_off. `rows` bounds the segments (the grid).
+void gdp_scan_segs(const float* conv, const float* ab, int64_t ld_ab, const BatchSegs* segs, int64_t state_off, int rows,
+                   const GdpShape& s, float* out, void* stream);
+/// A batch window's DeltaProduct records into each segment's session: the inputs (proj's first conv_cols columns, rows `ld`
+/// apart), the prepared convolutions [rows][conv_cols] and decays (rows `ld_ab` apart, heads * (1 + n) each) of row r to
+/// row r - row0[seg] of rec_in, rec_conv (+ rec_off) and rec_ab (+ ab_off).
+void gdp_records(const float* proj, int64_t ld, const float* conv, const float* ab, int64_t ld_ab, const BatchSegs* segs,
+                 int64_t rec_off, int64_t ab_off, int rows, const GdpShape& s, void* stream);
+/// kv_store into each row's segment's cache of attention layer `layer` (format `fmt`).
+void kv_store_segs(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const BatchSegs* segs, int layer,
+                   KvFmt fmt, void* stream);
+/// idx_prepare with each row's indexer key into its segment's cache of layer `layer`.
+void idx_prepare_segs(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
+                      const int32_t* pos, int rows, int heads, float head_scale, const BatchSegs* segs, int layer, float* qf,
+                      float* qw, void* stream);
+/// idx_scores with each segment's rows against its own indexer keys (a segment at most kRows rows); `rows` bounds the
+/// segments.
+void idx_scores_segs(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const BatchSegs* segs,
+                     int layer, int64_t max_keys, float* scores, int64_t ld, void* stream);
+/// sdsa_attend with each row reading its segment's cache of layer `layer` (format `fmt`).
+void sdsa_attend_segs(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                      float scale, const BatchSegs* segs, int layer, KvFmt fmt, int64_t max_keys, void* scratch, float* out,
+                      void* stream);
+
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 
 /// The planar picture [3][gy * patch][gx * patch] as patch rows [gy * gx][3 * patch * patch] (channel, row, column).

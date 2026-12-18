@@ -72,8 +72,10 @@ __device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
 
 // A warp per (row, group of 128): groups 0, 1 the key's, 2, 3 the value's.
 __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
-                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int fmt) {
+                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int fmt,
+                                const BatchSegs* __restrict__ segs, int layer) {
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (segs) cache = segs->kv[layer][segs->seg[r]];
     const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
     float x[4];
 #pragma unroll
@@ -97,8 +99,10 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
 __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __restrict__ kw, int64_t ld_kw,
                                    const float* __restrict__ kn, const float* __restrict__ kb, float eps,
                                    const int32_t* __restrict__ pos, int heads, float head_scale, uint8_t* __restrict__ idx,
-                                   float* __restrict__ qf, float* __restrict__ qw) {
+                                   float* __restrict__ qf, float* __restrict__ qw, const BatchSegs* __restrict__ segs,
+                                   int layer) {
     const int r = blockIdx.x, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (segs) idx = segs->idx[layer][segs->seg[r]];
     if (w == 0) {
         const float* x = kw + (size_t) r * ld_kw;
         float v[4], s = 0.f;
@@ -155,8 +159,16 @@ constexpr int kScoreLd = kIdxDim + 16;   // smem bytes a row: 36 words, so a fra
 __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                                                       const uint8_t* __restrict__ idx, float* __restrict__ scores,
-                                                                      int64_t ld) {
-    const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+                                                                      int64_t ld, const BatchSegs* __restrict__ segs, int layer) {
+    int r0 = blockIdx.y * kScoreRows;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (segs) {   // a batch window: grid.y is the segment, its rows against its own keys
+        const int sg = blockIdx.y;
+        if (sg >= segs->n) return;
+        r0 = segs->row0[sg];
+        rows = segs->row0[sg + 1];
+        idx = segs->idx[layer][sg];
+    }
     const int64_t key0 = (int64_t) blockIdx.x * kScoreKeys;
     __shared__ int64_t s_n;
     if (threadIdx.x == 0) {
@@ -378,8 +390,10 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
                                                               const int32_t* __restrict__ pos, const int32_t* __restrict__ sel,
                                                               int heads, int top_k, float scale,
                                                               const uint8_t* __restrict__ cache, int fmt, int chunks,
-                                                              Part* __restrict__ parts, float* __restrict__ outs, int r0) {
+                                                              Part* __restrict__ parts, float* __restrict__ outs, int r0,
+                                                              const BatchSegs* __restrict__ segs, int layer) {
     const int r = r0 + blockIdx.y, c = blockIdx.x, rs = blockIdx.y;
+    if (segs) cache = segs->kv[layer][segs->seg[r]];
     const int64_t n = (int64_t) pos[r] + 1;
     const int64_t nk = n > top_k ? top_k : n;
     const int64_t k0 = (int64_t) c * kAttnChunk;
@@ -541,7 +555,7 @@ int attn_chunks(int top_k, int64_t max_keys) {
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
     if (rows <= 0) return;
-    kv_store_kernel<<<rows, 128, 0, (cudaStream_t) stream>>>(k, v, ld, pos, c.kv, (int) c.fmt);
+    kv_store_kernel<<<rows, 128, 0, (cudaStream_t) stream>>>(k, v, ld, pos, c.kv, (int) c.fmt, nullptr, 0);
     check("kv_store");
 }
 
@@ -551,7 +565,7 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
     if (rows <= 0) return;
     if (heads > kIdxMaxHeads) throw std::runtime_error("mistral5 idx_prepare: too many indexer heads");
     idx_prepare_kernel<<<rows, 32 * (heads + 1), 0, (cudaStream_t) stream>>>(q, kw, ld_kw, k_norm, k_bias, eps, pos, heads,
-                                                                             head_scale, c.idx, qf, qw);
+                                                                             head_scale, c.idx, qf, qw, nullptr, 0);
     check("idx_prepare");
 }
 
@@ -560,7 +574,8 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     if (rows <= 0 || max_keys <= top_k) return;
     if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores: the indexer has 4 heads");
     const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys), (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
-    idx_scores_kernel<<<grid, kScoreWarps * 32, 0, (cudaStream_t) stream>>>(qf, qw, pos, rows, top_k, c.idx, scores, ld);
+    idx_scores_kernel<<<grid, kScoreWarps * 32, 0, (cudaStream_t) stream>>>(qf, qw, pos, rows, top_k, c.idx, scores, ld, nullptr,
+                                                                            0);
     check("idx_scores");
 }
 
@@ -578,8 +593,10 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
     return slice * chunks * kSdsaMaxHeads * (sizeof(Part) + kSdsaHeadDim * sizeof(float)) + 256;
 }
 
-void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
-                 float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream) {
+namespace {
+void attend_launch(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                   float scale, const uint8_t* cache, KvFmt fmt, const BatchSegs* segs, int layer, int64_t max_keys,
+                   void* scratch, float* out, void* stream) {
     if (rows <= 0) return;
     if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend: too many heads");
     const int chunks = attn_chunks(top_k, max_keys);
@@ -591,11 +608,55 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
     for (int r0 = 0; r0 < rows; r0 += slice) {
         const int n = std::min(slice, rows - r0);
         attend_kernel<<<dim3((unsigned) chunks, (unsigned) n), kAttnThreads, 0, st>>>(q, ld_q, pos, sel, heads, top_k, scale,
-                                                                                      c.kv, (int) c.fmt, chunks, parts, outs,
-                                                                                      r0);
+                                                                                      cache, (int) fmt, chunks, parts, outs,
+                                                                                      r0, segs, layer);
         merge_kernel<<<(unsigned) n, kAttnThreads, 0, st>>>(pos, heads, top_k, chunks, parts, outs, out, r0);
     }
     check("sdsa_attend");
+}
+}  // namespace
+
+void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                 float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream) {
+    attend_launch(q, ld_q, pos, sel, rows, heads, top_k, scale, c.kv, c.fmt, nullptr, 0, max_keys, scratch, out, stream);
+}
+
+void sdsa_attend_segs(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
+                      float scale, const BatchSegs* segs, int layer, KvFmt fmt, int64_t max_keys, void* scratch, float* out,
+                      void* stream) {
+    if (layer < 0 || layer >= kSegSdsaMax) throw std::runtime_error("mistral5 sdsa_attend_segs: layer out of the table");
+    attend_launch(q, ld_q, pos, sel, rows, heads, top_k, scale, nullptr, fmt, segs, layer, max_keys, scratch, out, stream);
+}
+
+void kv_store_segs(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const BatchSegs* segs, int layer,
+                   KvFmt fmt, void* stream) {
+    if (rows <= 0) return;
+    if (layer < 0 || layer >= kSegSdsaMax) throw std::runtime_error("mistral5 kv_store_segs: layer out of the table");
+    kv_store_kernel<<<rows, 128, 0, (cudaStream_t) stream>>>(k, v, ld, pos, nullptr, (int) fmt, segs, layer);
+    check("kv_store_segs");
+}
+
+void idx_prepare_segs(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
+                      const int32_t* pos, int rows, int heads, float head_scale, const BatchSegs* segs, int layer, float* qf,
+                      float* qw, void* stream) {
+    if (rows <= 0) return;
+    if (heads > kIdxMaxHeads) throw std::runtime_error("mistral5 idx_prepare: too many indexer heads");
+    if (layer < 0 || layer >= kSegSdsaMax) throw std::runtime_error("mistral5 idx_prepare_segs: layer out of the table");
+    idx_prepare_kernel<<<rows, 32 * (heads + 1), 0, (cudaStream_t) stream>>>(q, kw, ld_kw, k_norm, k_bias, eps, pos, heads,
+                                                                             head_scale, nullptr, qf, qw, segs, layer);
+    check("idx_prepare_segs");
+}
+
+void idx_scores_segs(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const BatchSegs* segs,
+                     int layer, int64_t max_keys, float* scores, int64_t ld, void* stream) {
+    if (rows <= 0 || max_keys <= top_k) return;
+    if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores: the indexer has 4 heads");
+    if (layer < 0 || layer >= kSegSdsaMax) throw std::runtime_error("mistral5 idx_scores_segs: layer out of the table");
+    static_assert(kRows <= kScoreRows, "a segment's rows fit one row group");
+    const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys), (unsigned) std::min(rows, kRows));
+    idx_scores_kernel<<<grid, kScoreWarps * 32, 0, (cudaStream_t) stream>>>(qf, qw, pos, rows, top_k, nullptr, scores, ld, segs,
+                                                                            layer);
+    check("idx_scores_segs");
 }
 
 }  // namespace basalt::models::mistral5

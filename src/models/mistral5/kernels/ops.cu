@@ -160,15 +160,24 @@ __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __res
 
 // ---- the DeltaProduct
 
+// With `segs` (a batch window) row r is row r - row0 of its segment, whose history is segs->gconv[seg] + state_off.
 __global__ void gdp_conv_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
-                                const float* __restrict__ state, int rows, int cols, int taps, float* __restrict__ out) {
+                                const float* __restrict__ state, int rows, int cols, int taps, float* __restrict__ out,
+                                const BatchSegs* __restrict__ segs, int64_t state_off) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int r = blockIdx.y;
     if (c >= cols) return;
+    int first = 0;   // the row the segment starts at
+    if (segs) {
+        if (r >= segs->row0[segs->n]) return;
+        const int sg = segs->seg[r];
+        first = segs->row0[sg];
+        state = segs->gconv[sg] + state_off;
+    }
     float acc = 0.f;
     for (int j = 0; j < taps; ++j) {
-        const int t = r - (taps - 1) + j;   // the input j taps back
-        const float x = t >= 0 ? proj[(size_t) t * ld + c] : state[(size_t) (taps - 1 + t) * cols + c];
+        const int t = r - first - (taps - 1) + j;   // the input j taps back, in the segment's rows
+        const float x = t >= 0 ? proj[(size_t) (first + t) * ld + c] : state[(size_t) (taps - 1 + t) * cols + c];
         acc += w[(size_t) c * taps + j] * x;
     }
     out[(size_t) r * cols + c] = acc / (1.0f + expf(-acc));
@@ -248,10 +257,23 @@ template <int N>
 __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
                                                                    int64_t ld_ab, const float* __restrict__ state,
                                                                    float* __restrict__ state_out, int rows, int heads,
-                                                                   float* __restrict__ out) {
+                                                                   float* __restrict__ out, const BatchSegs* __restrict__ segs,
+                                                                   int64_t state_off) {
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * kScanWarps + (threadIdx.x >> 5);   // head * kGdpV + v
     if (gw >= heads * kGdpV) return;
+    if (segs) {   // a batch window: grid.y is the segment, its rows from its own state
+        const int sg = blockIdx.y;
+        if (sg >= segs->n) return;
+        const int r0 = segs->row0[sg];
+        rows = segs->row0[sg + 1] - r0;
+        const int cols0 = heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV;
+        conv += (size_t) r0 * cols0;
+        ab += (size_t) r0 * ld_ab;
+        if (out) out += (size_t) r0 * heads * kGdpV;
+        state = segs->gs[sg] + state_off;
+        state_out = segs->gs_win[sg] + state_off;
+    }
     const int h = gw / kGdpV, v = gw % kGdpV;
     const int cols = heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV;
     const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
@@ -448,7 +470,7 @@ void gdp_conv(const float* proj, int64_t ld, const float* w, const float* state,
     if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv: 2 to 9 taps");
     const int cols = s.conv_cols();
     gdp_conv_kernel<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
-        proj, ld, w, state, rows, cols, s.conv, out);
+        proj, ld, w, state, rows, cols, s.conv, out, nullptr, 0);
     check("gdp_conv");
 }
 
@@ -468,20 +490,67 @@ void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const f
     check("gdp_prep");
 }
 
-void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
-              const GdpShape& s, float* out, void* stream) {
+namespace {
+void scan_launch(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+                 const GdpShape& s, float* out, const BatchSegs* segs, int64_t state_off, void* stream) {
     if (rows <= 0) return;
     const int warps = s.heads * kGdpV;
-    const dim3 grid((unsigned) ((warps + kScanWarps - 1) / kScanWarps));
+    const dim3 grid((unsigned) ((warps + kScanWarps - 1) / kScanWarps), segs ? (unsigned) rows : 1u);
     const cudaStream_t st = (cudaStream_t) stream;
     switch (s.n) {
-    case 1: gdp_scan_kernel<1><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
-    case 2: gdp_scan_kernel<2><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
-    case 3: gdp_scan_kernel<3><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
-    case 4: gdp_scan_kernel<4><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out); break;
+    case 1: gdp_scan_kernel<1><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out, segs, state_off); break;
+    case 2: gdp_scan_kernel<2><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out, segs, state_off); break;
+    case 3: gdp_scan_kernel<3><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out, segs, state_off); break;
+    case 4: gdp_scan_kernel<4><<<grid, kScanWarps * 32, 0, st>>>(conv, ab, ld_ab, state, state_out, rows, s.heads, out, segs, state_off); break;
     default: throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
     }
     check("gdp_scan");
+}
+}  // namespace
+
+void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+              const GdpShape& s, float* out, void* stream) {
+    scan_launch(conv, ab, ld_ab, state, state_out, rows, s, out, nullptr, 0, stream);
+}
+
+void gdp_scan_segs(const float* conv, const float* ab, int64_t ld_ab, const BatchSegs* segs, int64_t state_off, int rows,
+                   const GdpShape& s, float* out, void* stream) {
+    scan_launch(conv, ab, ld_ab, nullptr, nullptr, std::min(rows, kRows), s, out, segs, state_off, stream);
+}
+
+void gdp_conv_segs(const float* proj, int64_t ld, const float* w, const BatchSegs* segs, int64_t state_off, int rows,
+                   const GdpShape& s, float* out, void* stream) {
+    if (rows <= 0) return;
+    if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv: 2 to 9 taps");
+    const int cols = s.conv_cols();
+    gdp_conv_kernel<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
+        proj, ld, w, nullptr, rows, cols, s.conv, out, segs, state_off);
+    check("gdp_conv_segs");
+}
+
+namespace {
+// A thread per value: row r's inputs, convolutions and decays to row r - row0 of its segment's records.
+__global__ void gdp_records_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ conv,
+                                   const float* __restrict__ ab, int64_t ld_ab, const BatchSegs* __restrict__ segs,
+                                   int64_t rec_off, int64_t ab_off, int cols, int abw) {
+    const int r = blockIdx.y;
+    if (r >= segs->row0[segs->n]) return;
+    const int sg = segs->seg[r], lr = r - segs->row0[sg];
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < cols; c += gridDim.x * blockDim.x) {
+        segs->rec_in[sg][rec_off + (size_t) lr * cols + c] = proj[(size_t) r * ld + c];
+        segs->rec_conv[sg][rec_off + (size_t) lr * cols + c] = conv[(size_t) r * cols + c];
+        if (c < abw) segs->rec_ab[sg][ab_off + (size_t) lr * abw + c] = ab[(size_t) r * ld_ab + c];
+    }
+}
+}  // namespace
+
+void gdp_records(const float* proj, int64_t ld, const float* conv, const float* ab, int64_t ld_ab, const BatchSegs* segs,
+                 int64_t rec_off, int64_t ab_off, int rows, const GdpShape& s, void* stream) {
+    if (rows <= 0) return;
+    const int cols = s.conv_cols(), abw = s.heads * (1 + s.n);
+    gdp_records_kernel<<<dim3(32u, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(proj, ld, conv, ab, ld_ab, segs, rec_off,
+                                                                                    ab_off, cols, abw);
+    check("gdp_records");
 }
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
