@@ -284,6 +284,22 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
 - **Gate:** no slot count slower than Flash-Next's own rounds, measured with int8 KV, a pinned expert cache and adapting
   tiers, on the bench fixtures in turn (A/B order alternated). Results are on the benchmark pages.
 
+### Mistral 5 Nano
+
+- **State:** per session its own caches, allocated for the whole context at start (not pooled): the 32 GDP DeltaProduct
+  recurrences and convolution histories, the 8 SDSA layers' K/V and indexer keys, the MTP layer's K/V and the
+  sampler. With `--max-running 1` there is no batch slot (the batch identity tool's reference runs alone in a 2-slot engine).
+- **Kernels:** the GDP convolution and scan, the records scatter, the SDSA K/V store, the indexer's preparation and scores
+  and the attention take a segment table (`BatchSegs`: per segment its first row and its state and cache pointers); without
+  one the call is the solo window's. A segment's rows run the same per-row arithmetic as its solo window, so its bits match.
+- **On the driver:** `batch_rows` is the window's 16 rows (`kRows`), the cap a window holds. `batch_stage` fills the
+  segment table and stages tokens and positions, `batch_forward` runs the body over every row into the shared logits,
+  `batch_take` copies a segment's rows into its session, `batch_draw` samples on the session's stream. `draft_batch` runs one
+  MTP chain over every eligible slot's last row (one row a slot, graph-captured by slot count and steps); a slot that
+  cannot draft that round drafts alone.
+- **Experts:** all of them on the card where it holds the model (RTX PRO 6000), so the union of a batch's experts costs
+  only card reads and batches pay close to linearly up to 16 slots. With experts in RAM the caveat below applies.
+
 ## The MoE caveat
 
 Rows from different conversations route independently. With k of E experts a row, R independent rows touch about
