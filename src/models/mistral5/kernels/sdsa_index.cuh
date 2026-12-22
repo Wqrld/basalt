@@ -72,8 +72,10 @@ template <bool Fragments>
 __device__ void idx_scores_decode_stage(const float* __restrict__ qf, const float* __restrict__ qw,
                                         const int32_t* __restrict__ pos, int rows, int top_k,
                                         const uint8_t* __restrict__ idx, int64_t cs, float* __restrict__ scores,
-                                        int64_t ld) {
-    const int r0 = blockIdx.y * kDecScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+                                        int64_t ld, const uint8_t* const* __restrict__ rows_at = nullptr) {
+    // With `rows_at` a block takes one row, its keys at rows_at[row]: rows of different caches in one launch.
+    const int r0 = blockIdx.y * (rows_at ? 1 : kDecScoreRows), lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (rows_at) rows = r0 + 1, idx = rows_at[r0];
     const int64_t key0 = (int64_t) blockIdx.x * kDecScoreKeys;
     // Each warp has the same bound, including rows not scored and the last partial block.
     const int last = lane < kDecScoreRows && r0 + lane < rows ? pos[r0 + lane] : -1;

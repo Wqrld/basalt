@@ -199,6 +199,13 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_decode_kern
     idx_scores_decode_stage<Fragments>(qf, qw, pos, rows, top_k, idx, cs, scores, ld);
 }
 
+__global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_rows_kernel(
+    const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int rows, int top_k,
+    const uint8_t* const* __restrict__ rows_at, int64_t cs, float* __restrict__ scores, int64_t ld) {
+    bk::pdl_wait();
+    idx_scores_decode_stage<false>(qf, qw, pos, rows, top_k, nullptr, cs, scores, ld, rows_at);
+}
+
 #include "sdsa_panels.cuh"
 
 // ---- thin top-k and attention kernel wrappers -------------------------------------------------------------------------
@@ -677,6 +684,15 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
                        qw, pos, rows, top_k, c.idx, cs, scores, ld);
     }
     check("idx_scores");
+}
+
+void idx_scores_rows(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
+                     const uint8_t* const* row_idx, int64_t stride, int64_t max_keys, float* scores, int64_t ld, void* stream) {
+    if (rows <= 0 || max_keys <= top_k) return;
+    if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores_rows: the indexer has 4 heads");
+    bk::launch_pdl(idx_scores_rows_kernel, dim3((unsigned) ((max_keys + kDecScoreKeys - 1) / kDecScoreKeys), (unsigned) rows),
+                   dim3(kDecScoreWarps * 32), 0, (cudaStream_t) stream, qf, qw, pos, rows, top_k, row_idx, stride, scores, ld);
+    check("idx_scores_rows");
 }
 
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {

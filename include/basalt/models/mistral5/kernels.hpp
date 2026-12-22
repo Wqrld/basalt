@@ -333,6 +333,10 @@ void idx_scores_packed(const float* qf, const float* qw, const int32_t* pos, int
 /// Fragments pair the four heads of one to four rows. Use the same layout at preparation and scoring.
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,
                 int64_t max_keys, float* scores, int64_t ld, void* stream, bool fragments = false);
+/// idx_scores of rows of different caches in one launch: row r's keys at row_idx[r] (device [rows]), `stride` bytes apart. The
+/// same scores bit for bit.
+void idx_scores_rows(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k,
+                     const uint8_t* const* row_idx, int64_t stride, int64_t max_keys, float* scores, int64_t ld, void* stream);
 /// Each scored row's top_k keys (the larger score first; the lower position wins a tie) into sel [rows][top_k], in
 /// position order; a row with at most top_k keys takes keys 0..pos[r]. `max_keys` bounds pos[r] + 1. A long row among few
 /// is selected in two stages over several blocks, with the same result as one block.

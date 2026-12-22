@@ -460,13 +460,24 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         // each segment's indexer picks into its rows of w.sel, then one attention over every row, each on its own
         // session's cache (the batch's row table): a row's chunks and merge are what its own window's are
         int64_t most = 1;
-        for (const Seg& sg : segs_) {
-            const SdsaCache& sc = seg_cache(sg, state);
-            idx_scores(w.qf + (size_t) sg.row0 * H * g_.idx_dim, w.qw + (size_t) sg.row0 * H, pos + sg.row0, sg.rows, H, g_.top_k,
-                       sc, sg.keys, w.scores, sg.keys, stream_);
-            idx_topk(w.scores, sg.keys, pos + sg.row0, sg.rows, g_.top_k, sg.keys, w.sel + (size_t) sg.row0 * g_.top_k, w.top_scr,
-                     stream_);
-            most = std::max(most, sg.keys);
+        const uint8_t** row_idx = m_.batch().row_kv + (size_t) (g_.sdsa_layers() + 1 + (state == kMtpState ? g_.sdsa_layers() : state)) * kBatchCap;
+        for (size_t i = 0; i < segs_.size();) {   // neighbours together, as many as the scores' scratch holds; the picks are the same
+            const int row0 = segs_[i].row0;
+            int n = segs_[i].rows;
+            int64_t kb = segs_[i].keys;
+            size_t j = i + 1;
+            for (; j < segs_.size() && segs_[j].row0 == row0 + n; ++j) {
+                const int64_t wider = std::max(kb, segs_[j].keys);
+                if ((n + segs_[j].rows) * wider > w.score_cap) break;
+                n += segs_[j].rows, kb = wider;
+            }
+            const float *qf = w.qf + (size_t) row0 * H * g_.idx_dim, *qw = w.qw + (size_t) row0 * H;
+            const SdsaCache& sc = seg_cache(segs_[i], state);
+            if (j == i + 1) idx_scores(qf, qw, pos + row0, n, H, g_.top_k, sc, kb, w.scores, kb, stream_);
+            else idx_scores_rows(qf, qw, pos + row0, n, H, g_.top_k, row_idx + row0, idx_stride(sc), kb, w.scores, kb, stream_);
+            idx_topk(w.scores, kb, pos + row0, n, g_.top_k, kb, w.sel + (size_t) row0 * g_.top_k, w.top_scr, stream_);
+            most = std::max(most, kb);
+            i = j;
         }
         const SdsaCache& c0 = seg_cache(segs_[0], state);
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
