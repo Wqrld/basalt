@@ -14,6 +14,9 @@
 #include "basalt/model/batch_window.hpp"
 #include "basalt/model/beside.hpp"
 
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -63,10 +66,42 @@ struct BatchShared {
     bool graph_short_noted = false;
 };
 
+/// BASALT_BATCH_PROF=1: where the batch windows' host time goes, a line on stderr every 200 windows.
+struct BatchProf {
+    using C = std::chrono::steady_clock;
+    static bool on() {
+        static const bool v = [] { const char* e = std::getenv("BASALT_BATCH_PROF"); return e && e[0] == '1'; }();
+        return v;
+    }
+    double outside = 0, reserve = 0, forward = 0, draw = 0, wait = 0;
+    long windows = 0, rows = 0, slots = 0, hit = 0, direct = 0, capture = 0;
+    C::time_point last{}, t{};
+    double lap() {
+        const C::time_point now = C::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - t).count();
+        t = now;
+        return ms;
+    }
+    void report() {
+        const double w = (double) windows;
+        std::fprintf(stderr, "BATCHPROF windows %ld slots %.1f rows %.1f | ms: outside %.2f reserve %.2f launch %.2f draw %.2f wait %.2f | graph hit %ld direct %ld capture %ld\n",
+                     windows, slots / w, rows / w, outside / w, reserve / w, forward / w, draw / w, wait / w, hit, direct, capture);
+        const C::time_point keep = last;
+        *this = BatchProf{};
+        last = keep;
+    }
+};
+inline BatchProf& batch_prof() { static BatchProf p; return p; }
+
 class BatchSession : public ModelSession {
 public:
     Result decode_batch(ModelSession* const* peers, const DecodeRequest* reqs, int n) final {
         if (n == 1) return peers[0]->decode_window(reqs[0]);
+        BatchProf* const prof = BatchProf::on() ? &batch_prof() : nullptr;
+        if (prof) {
+            prof->t = BatchProf::C::now();
+            if (prof->last.time_since_epoch().count()) prof->outside += std::chrono::duration<double, std::milli>(prof->t - prof->last).count();
+        }
         const std::string who = batch_name();
         std::vector<BatchSession*> ss;
         for (int i = 0; i < n; ++i) {
@@ -117,6 +152,9 @@ public:
             key.push_back((uint64_t) w.rows);
         }
         BatchShared& sh = batch_shared();
+        if (prof) prof->reserve += prof->lap();
+        const bool graph_hit = prof && sh.graphs.find(key) != nullptr;
+        const bool graph_new = prof && !graph_hit && sh.seen.find(key) != nullptr;
         if (!batch_captured()) {
             if (!batch_forward(v, err)) {
                 {
@@ -172,6 +210,10 @@ public:
             }
         }
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
+        if (prof) {
+            prof->forward += prof->lap();
+            ++(graph_hit ? prof->hit : graph_new ? prof->capture : prof->direct);
+        }
         // each session its rows back, then its draws, all queued; one sync, then the picks
         std::vector<const int32_t*> picks((size_t) n, nullptr);
         const bool together = batch_draw_together(v);
@@ -181,10 +223,16 @@ public:
                 return {Status::Error, who + ": " + err};
         }
         if (together && !batch_draw_all(v, picks.data(), err)) return {Status::Error, who + ": " + err};
+        if (prof) prof->draw += prof->lap();
         cudaError_t synced = cudaSuccess;
         {
             core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the window's one sync
             synced = cudaStreamSynchronize(st);
+        }
+        if (prof) {
+            prof->wait += prof->lap();
+            prof->rows += w.rows, prof->slots += n, prof->last = prof->t;
+            if (++prof->windows == 200) prof->report();
         }
         end.open = false;
         if (!batch_end(synced) || synced != cudaSuccess)
