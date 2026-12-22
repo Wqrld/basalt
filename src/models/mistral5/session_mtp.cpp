@@ -243,7 +243,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 model::Result Session::draft_pass(int first, int n, int64_t keys) {
     std::string err;
     static_assert(kMaxDrafts < 16);
-    const uint64_t key = ((uint64_t) keys << 9) | ((uint64_t) ds_.collect << 8) | ((uint64_t) first << 4) | (uint64_t) n;
+    const uint64_t key = ((uint64_t) keys << 10) | ((uint64_t) m_.experts()->skip_handoff() << 9) | ((uint64_t) ds_.collect << 8) | ((uint64_t) first << 4) | (uint64_t) n;
     try {
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(key);

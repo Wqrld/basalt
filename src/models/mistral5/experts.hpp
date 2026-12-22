@@ -73,6 +73,9 @@ public:
     bool off_card() const;
     /// Every expert of every layer in the current tables resides on the main card.
     bool all_on_card() const;
+    /// Every expert is on the card, so a decode window built now needs no hand-off to the host: its ring and merge kernels
+    /// would find nothing to do. Graphs built on this answer carry all_on_card() in their key (BASALT_FULL_CARD=0: never).
+    bool skip_handoff() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
 

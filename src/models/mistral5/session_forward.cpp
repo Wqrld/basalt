@@ -492,7 +492,7 @@ void Session::decode_send(Work& w, const MoeWeights& mw, int rows, bool ring, co
     const bool off = ex.off_card() && ring;
     if (ring) ex.peer_send(mw.layer, rows, w.lat, ids, stream_);   // the second card starts before the card's own experts
     if (off) ex.ring(mw.layer, rows, w.lat, stream_);
-    else if (ex.off_card()) {   // the cards' alone: a second card's pairs through the doorbell, the RAM tier's left out
+    else if (ex.off_card() && !(m_.slots() == 1 && ex.skip_handoff())) {   // the cards' alone: a second card's pairs through the doorbell, the RAM tier's left out
         cudaMemsetAsync(w.ex_rows, 0, (size_t) rows * k * LT * 4, stream_);
         if (ex.peer()) ex.ring_peer(mw.layer, rows, w.lat, ids, stream_);
     }
