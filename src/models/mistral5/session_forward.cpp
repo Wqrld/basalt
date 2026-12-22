@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -49,8 +50,12 @@ bool Session::check(std::string& err) {
 // (device rows) stand in for the tokens' embeddings, launched direct.
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err) {
     TierExperts* ex = m_.experts();
+    const bool vhead = std::exchange(vhead_next_, false) && head > 0;
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0);
+    vhead_now_ = vhead;
+    struct Clear { bool& b; ~Clear() { b = false; } } clear{vhead_now_};
+    head_exact_ = !vhead;
     window_cold_ = rows == kSoloRows;   // exclude the wide shape until its graph is cached
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
@@ -61,7 +66,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
-            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows);
+            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows) | (uint64_t) vhead << 62;
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 window_cold_ = false;
@@ -660,7 +665,13 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
         return;
     }
-    if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
+    if (head > 0 && window && vhead_now_) {
+        const Mx8& h = m_.head();
+        bk::native_quantize_q8_1(w.hn + (size_t) (rows - head) * E, w.xq, E, head, stream_);
+        bk::mx_vhead(m_.vproxy(), h.w, w.xq, logits_, E, (int) h.rows, head, m_.vhead_scratch(), stream_);
+    } else if (head > 0) {
+        mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
+    }
     if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
 }
 

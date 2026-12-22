@@ -119,8 +119,9 @@ public:
     const Mx8& draft_head(int rank = 0) const { return dmap_[rank] ? dhead_[rank] : head_[rank]; }
     const int32_t* draft_map(int rank = 0) const { return dmap_[rank]; }
     const uint8_t* head_screen(int rank = 0) const { return head_screen_[rank]; }
-    /// The main head's 2-bit verify proxy (mx_vhead, tensor mode only; null: none).
+    /// The main head's 2-bit verify proxy (mx_vhead; null: none). One card: only with one slot and VRAM to spare.
     const uint8_t* vproxy(int rank = 0) const { return vproxy_[rank]; }
+    void* vhead_scratch() const { return vhead_scr_; }   // one card's, zeroed (tensor mode: the session's own)
     /// The draft head's context rows (a subset head): a request's prompt (`prompt`, may be null) and the target's pick
     /// (`pick`, -1 none) noted, the tokens the subset lacks given spare rows (their head rows, their 2-bit copy and their
     /// map entries rewritten on `stream`). Rows only ever hold a token's own row, so a slot's draft read alongside picks
@@ -205,6 +206,7 @@ private:
     bool moe(const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     void* device_buf(uint64_t bytes, int rank = 0);
     bool pack_paired_downs(int rank, std::string& err);
+    bool open_verify_head(std::string& err);
     bool draft_vocab(std::string& err);
     bool resident_sectors(const model::LoadRequest& req) const;
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
@@ -267,7 +269,8 @@ private:
     Mx8 dhead_[2];
     int32_t* dmap_[2] = {};
     uint8_t* head_screen_[2] = {};       // the draft head's 2-bit copy (mx_screen)
-    uint8_t* vproxy_[2] = {};            // the main head's 2-bit verify proxy (mx_vhead, tensor mode)
+    uint8_t* vproxy_[2] = {};            // the main head's 2-bit verify proxy (mx_vhead)
+    void* vhead_scr_ = nullptr;          // mx_vhead's scratch on one card
     spec::DraftCtx dctx_;                // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;
     int32_t* dctx_ids_[2] = {};          // the spare rows' tokens, staged for their gather

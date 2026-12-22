@@ -402,6 +402,9 @@ private:
     void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
     void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st);
     bool ensure_full_logits_tp2(std::string& err);
+    /// Every logit of the last window exact: reruns the whole head when the two-stage one ran (one card or a tensor pair).
+    bool ensure_exact_head(std::string& err);
+    bool near_top_only(const model::DecodeRequest& r) const;
     model::Result draft_begin_tp2(int32_t anchor, int64_t pos, int n);
     model::Result draft_end_tp2(int32_t* ids, float* conf, int max_n, int& n);
     void draft_chain_tp2(int rank, int n, int64_t keys);
@@ -427,6 +430,8 @@ private:
     bool head_exact_ = true;                 // false when mx_vhead ran: the exact head runs when the logits are read
     bool last_tp_greedy_ = false;            // the head's finish wrote the greedy picks into pick_
     void* vhead_scr_[2] = {};                // mx_vhead's scratch per card (zeroed once)
+    bool vhead_next_ = false, vhead_now_ = false;   // one card: the next forward's head, the window being built
+    bool hold_exact_ = false;                // one card: this request read whole rows, so its windows run the whole head
     std::unordered_set<uint32_t> tp_warmed_; // window shapes whose kernels a capture already loaded
     std::unordered_map<uint64_t, uint64_t> graph_lru_;
     uint64_t graph_use_ = 0;

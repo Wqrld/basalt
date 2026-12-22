@@ -15,6 +15,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -30,6 +31,8 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdlib>
+#include <cstring>
 #include <algorithm>
 #include <cstdio>
 #include <iterator>
@@ -677,6 +680,38 @@ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
     return ok;
 }
 
+// One card, one slot: a verify window scores the vocabulary from a 2-bit copy of the head and reads the exact rows near each
+// column's top only. The copy is taken from VRAM nothing else asks for: a card that holds every expert with room to spare.
+bool Mistral5Model::open_verify_head(std::string& err) {
+    namespace bk = basalt::kernels;
+    const char* v = std::getenv("BASALT_VHEAD");
+    if ((v && std::strcmp(v, "0") == 0) || slots_ != 1 || batch_rows_ || verify_rows_ != kSoloRows || !experts_ ||
+        !experts_->all_on_card() || head_[0].paired || !bk::mx_vhead_supported((int) head_[0].K, (int) head_[0].rows, verify_rows_))
+        return true;
+    size_t free_b = 0, total_b = 0;
+    const size_t bytes = bk::mx_vproxy_bytes((int) head_[0].K, head_[0].rows), scratch = bk::mx_vhead_scratch_bytes();
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        err = "cannot query free memory for the verify head";
+        return false;
+    }
+    if (free_b < bytes + scratch + 8 * kGiB) return true;   // a long prompt's buffers and KV growth come first
+    auto* proxy = static_cast<uint8_t*>(device_buf(bytes));
+    void* scr = proxy ? device_buf(scratch) : nullptr;
+    if (!scr) {
+        (void) cudaGetLastError();
+        return true;   // (a proxy without scratch stays unused and is freed with the model)
+    }
+    bk::mx_vproxy_pack(head_[0].w, (int) head_[0].K, head_[0].rows, proxy, nullptr);
+    if (cudaMemset(scr, 0, scratch) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        err = "the verify head's copy failed";
+        return false;
+    }
+    vproxy_[0] = proxy;
+    vhead_scr_ = scr;
+    basalt::log::info("basalt mistral5", "verify head: 2-bit copy (%.0f MiB) with exact rows near the top", (double) bytes / 1048576.0);
+    return true;
+}
+
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (tp2_) return attach_tp2(sessions);
     std::string err;
@@ -724,6 +759,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         if (model::Result r = x->prepare(); !r.ok()) return r;
     if (req.expert_cache <= 0 && resident_sectors(req) && !experts_->prepare_copies(stream_[0], err))
         return {model::Status::Error, "mistral5: " + err};
+    if (!open_verify_head(err)) return {model::Status::Error, "mistral5: " + err};
     return {};
 }
 
