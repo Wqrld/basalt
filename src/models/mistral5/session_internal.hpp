@@ -136,7 +136,7 @@ struct BatchScratch {
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
     } dr;
     cudaEvent_t stage_ev[kStage] = {};
-    const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
+    const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache, then the same of its indexer keys
     const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]

@@ -80,15 +80,18 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 void Session::stage_row_kv(int slot, bool mtp) {
     BatchScratch& b = m_.batch();
     const int L = g_.sdsa_layers() + 1;
-    const uint8_t** h = b.row_kv_h + (size_t) slot * L * kBatchCap;
+    const uint8_t** h = b.row_kv_h + (size_t) slot * 2 * L * kBatchCap;
+    const size_t I = (size_t) L * kBatchCap;   // the indexer keys' half
     for (const Seg& sg : segs_)
         for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) {
-            if (mtp) h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.kv;
-            else
-                for (int l = 0; l + 1 < L; ++l) h[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].kv;
+            for (int l = mtp ? L - 1 : 0; l < (mtp ? L : L - 1); ++l) {
+                const SdsaCache& c = mtp ? sg.s->mtp_cache_ : sg.s->caches_[(size_t) l];
+                h[(size_t) l * kBatchCap + r] = c.kv, h[I + (size_t) l * kBatchCap + r] = c.idx;
+            }
         }
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
     cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(b.row_kv + I + first, h + I + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
     if (mtp) return;
     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
     for (size_t i = 0; i < segs_.size(); ++i) {

@@ -289,8 +289,10 @@ struct SdsaCache {
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
 
-/// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
-void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
+/// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows. `row_kv` (device
+/// [rows], or null): row r's own cache in place of c.kv, all of c's format and stride.
+void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream,
+              const uint8_t* const* row_kv = nullptr);
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;
 /// q (rows of `heads` x kIdxDim, from the q product) rounded per (row, head) to E4M3 with a power-of-two scale into qf
@@ -299,7 +301,7 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 /// Fragments pair the four heads of one to four rows. Use the same layout at preparation and scoring.
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
-                 void* stream, bool fragments = false);
+                 void* stream, bool fragments = false, const uint8_t* const* row_idx = nullptr);
 /// Gather the indexer keys and their scales without changing their representation.
 void idx_gather(const SdsaCache& c, int count, uint8_t* dest, void* stream);
 /// Bytes of key panels for `count` cached indexer rows (128-key tiles, 4224 uint32_t words per tile).

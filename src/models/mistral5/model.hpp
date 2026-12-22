@@ -133,6 +133,7 @@ public:
         static constexpr int64_t kMinWeights = 12 << 20;   // smaller matrices stay on the decode kernels
         void *act = nullptr, *hidden = nullptr;         // MXFP8 planes: a product's input, an MLP's hidden rows
         size_t act_bytes = 0;                           // of each
+        bool always = false;   // BASALT_BATCH_TENSOR=2: every window whatever its rows, one slot too (to score its arithmetic)
         void* act16 = nullptr;                          // the routed branch's BF16 rows (it runs beside the mixer)
         int64_t K16 = 0;
         basalt::kernels::wgemm::Workspace ws16;

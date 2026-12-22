@@ -719,13 +719,16 @@ bool Mistral5Model::open_verify_head(std::string& err) {
 bool Mistral5Model::open_batch_tensor(std::string& err) {
     namespace bk = basalt::kernels;
     const char* v = std::getenv("BASALT_BATCH_TENSOR");
-    if (!v || std::strcmp(v, "1") != 0 || slots_ < 2 || batch_rows_ < BatchTensor::kMinRowsBf16) return true;
+    const bool always = v && std::strcmp(v, "2") == 0;
+    if (!always && (!v || std::strcmp(v, "1") != 0 || slots_ < 2 || batch_rows_ < BatchTensor::kMinRowsBf16)) return true;
+    const int most = std::max(batch_rows_, kSoloRows);
     const Geometry& g = pack_.geo;
     int64_t wide = std::max<int64_t>(2 * (int64_t) g.n_embd, g.n_ff);
     for (const BlockWeights& b : blocks_[0])
         if (b.moe.layer >= 0) wide = std::max(wide, b.moe.sh_up.rows);
     BatchTensor t;
-    t.act_bytes = basalt::prefill::mxfp8::act_bytes(batch_rows_, (wide + 127) / 128 * 128);
+    t.always = always;
+    t.act_bytes = basalt::prefill::mxfp8::act_bytes(most, (wide + 127) / 128 * 128);
     t.K16 = g.n_embd;
     bk::wgemm::Call c;
     c.fmt = bk::wgemm::Format::Bf16;
@@ -736,10 +739,10 @@ bool Mistral5Model::open_batch_tensor(std::string& err) {
         bk::wgemm::workspace_need(c, p, k);
         part = std::max(part, p), tickets = std::max(tickets, k);
     }
-    const std::size_t groups = (std::size_t) (batch_rows_ + bk::wgemm::kRows - 1) / bk::wgemm::kRows;
+    const std::size_t groups = (std::size_t) (most + bk::wgemm::kRows - 1) / bk::wgemm::kRows;
     part = std::max<std::size_t>(part * groups, 4), tickets = std::max<std::size_t>(tickets * groups, 4);
     t.act = device_buf(t.act_bytes), t.hidden = device_buf(t.act_bytes);
-    t.act16 = device_buf((uint64_t) batch_rows_ * t.K16 * 2);
+    t.act16 = device_buf((uint64_t) most * t.K16 * 2);
     t.ws16.partial = static_cast<float*>(device_buf(part * 4)), t.ws16.partial_floats = part;
     t.ws16.tickets = static_cast<int32_t*>(device_buf(tickets * 4)), t.ws16.tickets_n = tickets;
     if (!t.act || !t.hidden || !t.act16 || !t.ws16.partial || !t.ws16.tickets ||
@@ -749,7 +752,7 @@ bool Mistral5Model::open_batch_tensor(std::string& err) {
         return false;
     }
     btensor_ = t;
-    basalt::log::info("basalt mistral5", "batch windows of %d rows and more run their large shared products on the tensor cores", BatchTensor::kMinRows);
+    basalt::log::info("basalt mistral5", "%s run their large shared products on the tensor cores", always ? "all windows" : "batch windows of 40 rows and more");
     return true;
 }
 

@@ -130,7 +130,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
 
 bool Session::batch_wide(const Mx8& m, int rows) const {
     const Mistral5Model::BatchTensor& t = m_.batch_tensor();
-    return t.act && !segs_.empty() && rows >= t.kMinRows && m.rows * m.K >= t.kMinWeights && m.K % 512 == 0 && m.rows % 128 == 0 &&
+    return t.act && (t.always || (!segs_.empty() && rows >= t.kMinRows)) && m.rows * m.K >= t.kMinWeights && m.K % 512 == 0 && m.rows % 128 == 0 &&
            basalt::prefill::mxfp8::act_bytes(rows, m.K) <= t.act_bytes;
 }
 
@@ -189,7 +189,7 @@ void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K
     }
     // The routed branch's latent projections only: the mixer's BF16 products run beside them and would share the scratch.
     const Mistral5Model::BatchTensor& t = m_.batch_tensor();
-    if (t.act16 && !segs_.empty() && rows >= t.kMinRowsBf16 &&
+    if (t.act16 && (t.always || (!segs_.empty() && rows >= t.kMinRowsBf16)) &&
         ((K == g_.n_latent && n_out == g_.n_embd) || (K == g_.n_embd && n_out == g_.n_latent)) &&
         K % bk::wgemm::k_chunk(bk::wgemm::Format::Bf16) == 0) {
         bk::wgemm::pack(x, K, K, rows, t.act16, stream_);
@@ -360,7 +360,14 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     };
     if (segs_.empty() || state == -1) keys_of_rows(c, 0, rows);
     else
-        for (const Seg& sg : segs_) keys_of_rows(seg_cache(sg, state), sg.row0, sg.rows);
+    {   // every segment's rows in one launch each, by the batch's row tables (its caches share one format and stride)
+        const SdsaCache& c0 = seg_cache(segs_[0], state);
+        const size_t at = (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap;
+        const uint8_t** t = m_.batch().row_kv + at;
+        kv_store(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, c0, stream_, t);
+        idx_prepare(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, c0, w.qf, w.qw, stream_, fragments,
+                    t + (size_t) (g_.sdsa_layers() + 1) * kBatchCap);
+    }
 }
 
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each
@@ -524,7 +531,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     TierExperts& ex = *m_.experts();
     int32_t* ids = ring && ex.off_card() ? ex.choices(mw.layer, rows) : w.ids;
-    if (bk::router_select_latent_rows(rows) &&
+    if (bk::router_select_latent_rows(rows) && !m_.batch_tensor().always &&
         k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
         !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
         if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 &&
