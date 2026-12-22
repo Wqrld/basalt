@@ -125,6 +125,19 @@ public:
     /// The main head's 2-bit verify proxy (mx_vhead; null: none). One card: only with one slot and VRAM to spare.
     const uint8_t* vproxy(int rank = 0) const { return vproxy_[rank]; }
     void* gdp4_act() const { return gdp4_act_; }
+    /// BASALT_BATCH_TENSOR=1: wide batch windows run their large shared products on the tensor cores (MXFP8 or BF16
+    /// activations, as prompts do), so a row's low bits then depend on the window's width. Null buffers: off.
+    struct BatchTensor {
+        static constexpr int kMinRows = 40;             // MXFP8 products from this many rows
+        static constexpr int kMinRowsBf16 = 32;
+        static constexpr int64_t kMinWeights = 12 << 20;   // smaller matrices stay on the decode kernels
+        void *act = nullptr, *hidden = nullptr;         // MXFP8 planes: a product's input, an MLP's hidden rows
+        size_t act_bytes = 0;                           // of each
+        void* act16 = nullptr;                          // the routed branch's BF16 rows (it runs beside the mixer)
+        int64_t K16 = 0;
+        basalt::kernels::wgemm::Workspace ws16;
+    };
+    const BatchTensor& batch_tensor() const { return btensor_; }
     const basalt::kernels::wgemm::Workspace& gdp4_ws() const { return gdp4_ws_; }
     void* vhead_scratch() const { return vhead_scr_; }   // one card's, zeroed (tensor mode: the session's own)
     /// The draft head's context rows (a subset head): a request's prompt (`prompt`, may be null) and the target's pick
@@ -212,6 +225,7 @@ private:
     void* device_buf(uint64_t bytes, int rank = 0);
     bool pack_paired_downs(int rank, std::string& err);
     bool open_verify_head(std::string& err);
+    bool open_batch_tensor(std::string& err);
     bool open_gdp4(std::string& err);
     bool draft_vocab(std::string& err);
     bool resident_sectors(const model::LoadRequest& req) const;
@@ -277,6 +291,7 @@ private:
     uint8_t* head_screen_[2] = {};       // the draft head's 2-bit copy (mx_screen)
     uint8_t* vproxy_[2] = {};            // the main head's 2-bit verify proxy (mx_vhead)
     void* vhead_scr_ = nullptr;          // mx_vhead's scratch on one card
+    BatchTensor btensor_;
     void* gdp4_act_ = nullptr;           // the NVFP4 DeltaProduct inputs' packed activations [kSoloRows][E] bf16
     basalt::kernels::wgemm::Workspace gdp4_ws_;
     spec::DraftCtx dctx_;                // the subset head's spare rows: after its dbase_ own

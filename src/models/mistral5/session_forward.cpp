@@ -13,6 +13,9 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/sampler_compact.hpp"
+#include "basalt/kernels/window_gemm.hpp"
+#include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
@@ -125,11 +128,35 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     return check(err) && !ex->failed(err);
 }
 
+bool Session::batch_wide(const Mx8& m, int rows) const {
+    const Mistral5Model::BatchTensor& t = m_.batch_tensor();
+    return t.act && !segs_.empty() && rows >= t.kMinRows && m.rows * m.K >= t.kMinWeights && m.K % 512 == 0 && m.rows % 128 == 0 &&
+           basalt::prefill::mxfp8::act_bytes(rows, m.K) <= t.act_bytes;
+}
+
+static bool dense_product(const Mx8& m, const void* act, int rows, float* y, cudaStream_t st, bool run) {
+    namespace mx = basalt::prefill::mxfp8;
+    const mx::DenseOut o{m.w, m.rows, y, m.rows};
+    if (!(m.paired ? mx::dense_paired_fits(m.K, o) : mx::dense_fits(m.K, &o, 1))) return false;
+    if (!run) return true;
+    if (m.paired) mx::dense_paired(o, m.K, act, rows, false, st);
+    else mx::dense(&o, 1, m.K, act, rows, false, st);
+    return true;
+}
+
+bool Session::batch_mx8(const Mx8& m, const float* x, int rows, float* y) {
+    void* act = m_.batch_tensor().act;
+    if (!batch_wide(m, rows) || !dense_product(m, act, rows, y, stream_, false)) return false;
+    basalt::prefill::mxfp8::quantize_tokens(x, rows, m.K, m.K, act, stream_);
+    return dense_product(m, act, rows, y, stream_, true);
+}
+
 void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, bool quantize) {
     if (w.prompt_rows(rows)) {   // a prompt chunk: the tensor cores
         prompt_->mx8(m, x, rows, y, stream_);
         return;
     }
+    if (quantize && batch_mx8(m, x, rows, y)) return;
     if (quantize) bk::native_quantize_q8_1(x, w.xq, (int) m.K, rows, stream_);
     // The concurrent routed experts own w.exq. Use the unoccupied tail of
     // w.xq on this stream. After glu has produced all the codes, the widest
@@ -158,6 +185,18 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
 void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y) {
     if (work.prompt_rows(rows)) {
         prompt_->bf16(w, n_out, K, x, rows, y, ld_y, stream_);
+        return;
+    }
+    // The routed branch's latent projections only: the mixer's BF16 products run beside them and would share the scratch.
+    const Mistral5Model::BatchTensor& t = m_.batch_tensor();
+    if (t.act16 && !segs_.empty() && rows >= t.kMinRowsBf16 &&
+        ((K == g_.n_latent && n_out == g_.n_embd) || (K == g_.n_embd && n_out == g_.n_latent)) &&
+        K % bk::wgemm::k_chunk(bk::wgemm::Format::Bf16) == 0) {
+        bk::wgemm::pack(x, K, K, rows, t.act16, stream_);
+        bk::wgemm::Call c;
+        c.fmt = bk::wgemm::Format::Bf16, c.K = K;
+        c.m[0].w = reinterpret_cast<const uint8_t*>(w), c.m[0].rows = n_out, c.m[0].y = y, c.m[0].ld_y = ld_y;
+        bk::wgemm::gemm(c, t.act16, rows, t.ws16, stream_);
         return;
     }
     bk::bf16_gemv_fp32_mmvf_multi(x, K, w, y, ld_y, K, n_out, rows, stream_);
@@ -189,7 +228,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             c.m[0].y = w.proj, c.m[0].ld_y = P;
             bk::wgemm::gemm(c, m_.gdp4_act(), rows, m_.gdp4_ws(), stream_);
         } else {
-            mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
+            if (!batch_mx8(b.gdp.in, w.xa, rows, w.proj)) mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
         }
         bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     }
@@ -306,7 +345,7 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
     }
     const int64_t ld = projection.rows, qd = ld - 2 * g_.head_dim, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
-    mx8(w, projection, x, rows, w.proj, !xq);
+    if (!batch_mx8(projection, x, rows, w.proj)) mx8(w, projection, x, rows, w.proj, !xq);
     bf16(w, s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
@@ -532,6 +571,16 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
 }
 
 void Session::feed_window(Work& w, const Mx8& up, const Mx8& down, const float* x, int rows, float* y, bool xq) {
+    if (batch_wide(up, rows) && batch_wide(down, rows) && down.K == up.rows && !up.paired) {
+        namespace mx = basalt::prefill::mxfp8;
+        const Mistral5Model::BatchTensor& t = m_.batch_tensor();
+        if (mx::dense_relu2_fits(up.K, up.w, up.rows, t.hidden) && dense_product(down, t.hidden, rows, y, stream_, false)) {
+            mx::quantize_tokens(x, rows, up.K, up.K, t.act, stream_);
+            mx::dense_relu2_mxfp8(up.w, up.rows, up.K, t.act, rows, g_.clamp, t.hidden, stream_);
+            dense_product(down, t.hidden, rows, y, stream_, true);
+            return;
+        }
+    }
     if (!xq) bk::native_quantize_q8_1(x, w.xq, (int) up.K, rows, stream_);
     // Use the separate activation scratch while the routed branch owns w.exq.
     if (!up.paired && rows <= 16 && up.K % 128 == 0 && up.rows % 32 == 0 &&

@@ -7,6 +7,7 @@
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
+#include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
@@ -715,6 +716,43 @@ bool Mistral5Model::open_verify_head(std::string& err) {
 
 // BASALT_GDP4=1 (lossy, off by default): decode windows read the DeltaProducts' input projections from NVFP4 copies, 56% of
 // the MXFP8 bytes. Prompt chunks keep the pack's own weights.
+bool Mistral5Model::open_batch_tensor(std::string& err) {
+    namespace bk = basalt::kernels;
+    const char* v = std::getenv("BASALT_BATCH_TENSOR");
+    if (!v || std::strcmp(v, "1") != 0 || slots_ < 2 || batch_rows_ < BatchTensor::kMinRowsBf16) return true;
+    const Geometry& g = pack_.geo;
+    int64_t wide = std::max<int64_t>(2 * (int64_t) g.n_embd, g.n_ff);
+    for (const BlockWeights& b : blocks_[0])
+        if (b.moe.layer >= 0) wide = std::max(wide, b.moe.sh_up.rows);
+    BatchTensor t;
+    t.act_bytes = basalt::prefill::mxfp8::act_bytes(batch_rows_, (wide + 127) / 128 * 128);
+    t.K16 = g.n_embd;
+    bk::wgemm::Call c;
+    c.fmt = bk::wgemm::Format::Bf16;
+    std::size_t part = 0, tickets = 0;
+    for (const auto& s : {std::pair<int64_t, int64_t>{g.n_latent, g.n_embd}, {g.n_embd, g.n_latent}}) {
+        c.K = s.first, c.m[0].rows = s.second;
+        std::size_t p = 0, k = 0;
+        bk::wgemm::workspace_need(c, p, k);
+        part = std::max(part, p), tickets = std::max(tickets, k);
+    }
+    const std::size_t groups = (std::size_t) (batch_rows_ + bk::wgemm::kRows - 1) / bk::wgemm::kRows;
+    part = std::max<std::size_t>(part * groups, 4), tickets = std::max<std::size_t>(tickets * groups, 4);
+    t.act = device_buf(t.act_bytes), t.hidden = device_buf(t.act_bytes);
+    t.act16 = device_buf((uint64_t) batch_rows_ * t.K16 * 2);
+    t.ws16.partial = static_cast<float*>(device_buf(part * 4)), t.ws16.partial_floats = part;
+    t.ws16.tickets = static_cast<int32_t*>(device_buf(tickets * 4)), t.ws16.tickets_n = tickets;
+    if (!t.act || !t.hidden || !t.act16 || !t.ws16.partial || !t.ws16.tickets ||
+        cudaMemset(t.ws16.tickets, 0, tickets * 4) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "out of device memory for the batch windows' tensor-core buffers";
+        return false;
+    }
+    btensor_ = t;
+    basalt::log::info("basalt mistral5", "batch windows of %d rows and more run their large shared products on the tensor cores", BatchTensor::kMinRows);
+    return true;
+}
+
 bool Mistral5Model::open_gdp4(std::string& err) {
     namespace bk = basalt::kernels;
     const char* v = std::getenv("BASALT_GDP4");
@@ -775,7 +813,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     std::string err;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, req.expert_cache <= 0, err)))
         return {model::Status::Error, "mistral5: " + err};
-    if (!pack_paired_downs(0, err) || !open_gdp4(err)) return {model::Status::Error, "mistral5: " + err};
+    if (!pack_paired_downs(0, err) || !open_gdp4(err) || !open_batch_tensor(err)) return {model::Status::Error, "mistral5: " + err};
     // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
     // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
     // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of
