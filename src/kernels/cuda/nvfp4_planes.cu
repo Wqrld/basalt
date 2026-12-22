@@ -92,6 +92,7 @@ __global__ void to_bf16_kernel(const uint8_t* __restrict__ src, int64_t rows, in
 // A matrix to NVFP4 planes: the largest |value| (as uint bits: they order like the floats when non-negative), then one thread
 // a 16-value group.  V reads value i (row-major) of the source.
 struct Q8Values {   // Q8_0 blocks
+    static constexpr bool kSearch = false;
     const uint8_t* blocks;
     __device__ __forceinline__ float operator()(int64_t i, int64_t) const {
         const uint8_t* blk = blocks + (i / 32) * 34;
@@ -100,11 +101,22 @@ struct Q8Values {   // Q8_0 blocks
     }
 };
 struct F8Values {   // E4M3 codes [rows][K] times a scale per row
+    static constexpr bool kSearch = false;
     const uint8_t* codes;
     const float* row_scales;
     __device__ __forceinline__ float operator()(int64_t i, int64_t K) const {
         const float v = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) codes[i], __NV_E4M3)));
         return v * row_scales[i / K];
+    }
+};
+struct Mx8Values {   // MXFP8 rows: 132 bytes per 128 values, 4 UE8M0 scales then the E4M3 codes
+    static constexpr bool kSearch = true;
+    const uint8_t* blocks;
+    __device__ __forceinline__ float operator()(int64_t i, int64_t) const {
+        const uint8_t* blk = blocks + (i / 128) * 132;
+        const int j = (int) (i % 128);
+        const float v = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) blk[4 + j], __NV_E4M3)));
+        return ldexpf(v, (int) blk[j / 32] - 127);
     }
 };
 template <class V>
@@ -132,15 +144,30 @@ __global__ void to_planes_kernel(V val, int64_t rows, int64_t K, const float* __
         v[j] = val(r * K + g * 16 + j, K);
         m = fmaxf(m, fabsf(v[j]));
     }
-    const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m / (6.0f * gs), __NV_SATFINITE, __NV_E4M3);
-    const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
-    const float inv = sd > 0.0f ? 1.0f / (sd * gs) : 0.0f;
+    __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m / (6.0f * gs), __NV_SATFINITE, __NV_E4M3);
     // E2M1 to nearest, ties to the even code, saturating (this file builds for sm_120, without the FP4 converts)
     auto e2m1 = [](float x) -> uint32_t {
         const float a = fabsf(x);
         const uint32_t c = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3 : a <= 2.5f ? 4 : a < 3.5f ? 5 : a <= 5.0f ? 6 : 7;
         return c | (x < 0.0f && c ? 8u : 0u);
     };
+    if constexpr (V::kSearch) {
+        constexpr float kE2m1[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+        const int top = (int) sb;
+        float best = -1.0f;
+        for (int c = top; c > 0 && c >= top - 12; --c) {   // 8 codes an octave
+            const float sc = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) c, __NV_E4M3))) * gs;
+            float err = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const float d = fabsf(v[j]) - kE2m1[e2m1(v[j] / sc) & 7u] * sc;
+                err += d * d;
+            }
+            if (best < 0.0f || err < best) best = err, sb = (__nv_fp8_storage_t) c;
+        }
+    }
+    const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
+    const float inv = sd > 0.0f ? 1.0f / (sd * gs) : 0.0f;
     uint32_t w[2] = {0, 0};
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
@@ -211,6 +238,14 @@ void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float
         std::exit(1);
     }
     round_planes(Q8Values{(const uint8_t*) q8_blocks}, rows, K, planes, scale, (cudaStream_t) stream);
+}
+
+void from_mxfp8(const void* mxfp8_rows, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
+    if (!fits(rows, K) || K % 128 != 0) {
+        basalt::log::error("basalt", "nvfp4p::from_mxfp8: %lld x %lld", (long long) rows, (long long) K);
+        std::exit(1);
+    }
+    round_planes(Mx8Values{(const uint8_t*) mxfp8_rows}, rows, K, planes, scale, (cudaStream_t) stream);
 }
 
 void from_f8(const void* codes, const float* row_scales, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {

@@ -4,6 +4,7 @@
 // core::ExpertTier (one card, peer) or TpExpertStore (tensor) places them.
 #pragma once
 
+#include "basalt/kernels/window_gemm.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
@@ -56,6 +57,8 @@ struct SdsaWeights {
 };
 struct GdpWeights {
     Mx8 in, out;
+    const uint8_t* in4 = nullptr;       ///< `in` rounded to NVFP4 planes, decode windows only (open_gdp4; null: none)
+    const float* in4_scale = nullptr;
     Bf16 ab;       ///< the decay inputs (heads) and the steps' betas (heads x n)
     const float *conv = nullptr, *a_log = nullptr, *dt_bias = nullptr, *norm = nullptr;
 };
@@ -121,6 +124,8 @@ public:
     const uint8_t* head_screen(int rank = 0) const { return head_screen_[rank]; }
     /// The main head's 2-bit verify proxy (mx_vhead; null: none). One card: only with one slot and VRAM to spare.
     const uint8_t* vproxy(int rank = 0) const { return vproxy_[rank]; }
+    void* gdp4_act() const { return gdp4_act_; }
+    const basalt::kernels::wgemm::Workspace& gdp4_ws() const { return gdp4_ws_; }
     void* vhead_scratch() const { return vhead_scr_; }   // one card's, zeroed (tensor mode: the session's own)
     /// The draft head's context rows (a subset head): a request's prompt (`prompt`, may be null) and the target's pick
     /// (`pick`, -1 none) noted, the tokens the subset lacks given spare rows (their head rows, their 2-bit copy and their
@@ -207,6 +212,7 @@ private:
     void* device_buf(uint64_t bytes, int rank = 0);
     bool pack_paired_downs(int rank, std::string& err);
     bool open_verify_head(std::string& err);
+    bool open_gdp4(std::string& err);
     bool draft_vocab(std::string& err);
     bool resident_sectors(const model::LoadRequest& req) const;
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
@@ -271,6 +277,8 @@ private:
     uint8_t* head_screen_[2] = {};       // the draft head's 2-bit copy (mx_screen)
     uint8_t* vproxy_[2] = {};            // the main head's 2-bit verify proxy (mx_vhead)
     void* vhead_scr_ = nullptr;          // mx_vhead's scratch on one card
+    void* gdp4_act_ = nullptr;           // the NVFP4 DeltaProduct inputs' packed activations [kSoloRows][E] bf16
+    basalt::kernels::wgemm::Workspace gdp4_ws_;
     spec::DraftCtx dctx_;                // the subset head's spare rows: after its dbase_ own
     int64_t dbase_ = 0;
     int32_t* dctx_ids_[2] = {};          // the spare rows' tokens, staged for their gather

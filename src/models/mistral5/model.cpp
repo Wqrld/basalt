@@ -19,6 +19,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "basalt/log.hpp"
@@ -712,12 +713,69 @@ bool Mistral5Model::open_verify_head(std::string& err) {
     return true;
 }
 
+// BASALT_GDP4=1 (lossy, off by default): decode windows read the DeltaProducts' input projections from NVFP4 copies, 56% of
+// the MXFP8 bytes. Prompt chunks keep the pack's own weights.
+bool Mistral5Model::open_gdp4(std::string& err) {
+    namespace bk = basalt::kernels;
+    const char* v = std::getenv("BASALT_GDP4");
+    if (!v || std::strcmp(v, "1") != 0) return true;
+    if (slots_ != 1 || batch_rows_) {
+        err = "BASALT_GDP4 needs one slot";
+        return false;
+    }
+    const int64_t K = pack_.geo.n_embd;
+    uint64_t bytes = 0;
+    int n = 0;
+    std::size_t part = 0, tickets = 0;
+    for (BlockWeights& b : blocks_[0]) {
+        if (b.b.kind != Kind::Gdp) continue;
+        const Mx8& m = b.gdp.in;
+        if (!bk::nvfp4p::fits(m.rows, m.K) || m.K != K) {
+            err = "BASALT_GDP4: the DeltaProduct inputs' shape has no NVFP4 planes";
+            return false;
+        }
+        const size_t need = bk::nvfp4p::bytes(m.rows, m.K);
+        auto* w = static_cast<uint8_t*>(device_buf(need));
+        auto* scale = static_cast<float*>(device_buf(16));
+        if (!w || !scale) {
+            (void) cudaGetLastError();
+            err = "out of device memory for the NVFP4 DeltaProduct inputs";
+            return false;
+        }
+        bk::nvfp4p::from_mxfp8(m.w, m.rows, m.K, w, scale, nullptr);
+        b.gdp.in4 = w, b.gdp.in4_scale = scale;
+        bk::wgemm::Call c;
+        c.fmt = bk::wgemm::Format::Nvfp4;
+        c.K = m.K;
+        c.m[0].w = w, c.m[0].rows = m.rows;
+        std::size_t p = 0, t = 0;
+        bk::wgemm::workspace_need(c, p, t);
+        part = std::max(part, p), tickets = std::max(tickets, t);
+        bytes += need, ++n;
+    }
+    if (!n) return true;
+    gdp4_act_ = device_buf((uint64_t) kSoloRows * K * 2);
+    if (part) gdp4_ws_.partial = static_cast<float*>(device_buf(part * sizeof(float)));
+    if (tickets) gdp4_ws_.tickets = static_cast<int32_t*>(device_buf(tickets * sizeof(int32_t)));
+    gdp4_ws_.partial_floats = part, gdp4_ws_.tickets_n = tickets;
+    if (!gdp4_act_ || (part && !gdp4_ws_.partial) || (tickets && !gdp4_ws_.tickets) ||
+        (tickets && cudaMemset(gdp4_ws_.tickets, 0, tickets * sizeof(int32_t)) != cudaSuccess) ||
+        cudaDeviceSynchronize() != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "the NVFP4 DeltaProduct inputs could not be set up";
+        return false;
+    }
+    basalt::log::warn("basalt mistral5", "BASALT_GDP4: %d DeltaProduct input projections rounded to NVFP4 for decode (%.0f MiB, lossy)",
+                      n, (double) bytes / 1048576.0);
+    return true;
+}
+
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (tp2_) return attach_tp2(sessions);
     std::string err;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, req.expert_cache <= 0, err)))
         return {model::Status::Error, "mistral5: " + err};
-    if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
+    if (!pack_paired_downs(0, err) || !open_gdp4(err)) return {model::Status::Error, "mistral5: " + err};
     // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
     // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
     // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of

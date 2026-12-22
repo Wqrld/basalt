@@ -180,7 +180,17 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     if (packed) {
         prompt_->gdp_planes(b.gdp.in, w.xa, rows, w.proj, b.gdp.ab.w, abw, ab, lab, stream_);
     } else {
-        mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
+        if (b.gdp.in4 && window && !batch && rows <= kSoloRows) {
+            bk::wgemm::pack(w.xa, E, E, rows, m_.gdp4_act(), stream_);
+            bk::wgemm::Call c;
+            c.fmt = bk::wgemm::Format::Nvfp4;
+            c.K = E;
+            c.m[0].w = b.gdp.in4, c.m[0].rows = P, c.m[0].scale = b.gdp.in4_scale;
+            c.m[0].y = w.proj, c.m[0].ld_y = P;
+            bk::wgemm::gemm(c, m_.gdp4_act(), rows, m_.gdp4_ws(), stream_);
+        } else {
+            mx8(w, b.gdp.in, w.xa, rows, w.proj, !xq);
+        }
         bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     }
     float* st = gs_ + (size_t) b.state * sf;
@@ -625,7 +635,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                     }
                     // Finish the routed branch on its own stream before joining the shared expert.
                     const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
-                    const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
+                    const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? (nb->gdp.in4 ? nullptr : &nb->gdp.in) : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
                     moe_finish(w, b.moe, rows, true, w.routed, warm);
                 }
                 cudaEventRecord(join_ev_, side_);
@@ -650,7 +660,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             bk::pdl_state().plain = 1;
         }
         const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
-        const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
+        const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? (nb->gdp.in4 ? nullptr : &nb->gdp.in) : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
         if (!fork) moe_finish(w, b.moe, rows, true, w.routed, warm);
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
