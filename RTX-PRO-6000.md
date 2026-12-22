@@ -8,6 +8,7 @@ This branch builds on [slow4cyl/basalt](https://github.com/slow4cyl/basalt), bra
 |---|---|---|---|---|
 | Tensor cores for large batches | About 32 users or more | **+17% at 32 users, +22% at 48 and 64** | Slightly different: about 0.3% higher perplexity | No: `BASALT_BATCH_TENSOR=1` |
 | Attention search for all users in one go | Many users with chats over 2,048 tokens | **+21%** with 64 users at about 4,100 tokens | Identical | Yes |
+| Room for more drafts in a batch (256 tokens a step, was 128) | 64 users with structured output | +4% | Identical | Yes |
 | Attention cache writes for all users in one go | Many users | +2-3% | Identical | Yes |
 | Filtered output head | One user | **+7-8%** on chat and prose, none on structured output | Identical in our tests | Yes, with one slot and 8 GiB of VRAM to spare |
 | No CPU hand-off when all experts are on the card | One user | +2% | Identical in our tests | Yes |
@@ -15,6 +16,7 @@ This branch builds on [slow4cyl/basalt](https://github.com/slow4cyl/basalt), bra
 
 **In short**
 - **Many users:** set `BASALT_BATCH_TENSOR=1`. 64 users go from 2,261 to 2,824 tok/s in total (+25%).
+- **Three cards, 192 users:** about 8,000 tok/s on normal text and 10,000 on structured output, in pool mode.
 - **One user:** the defaults already help. Add `BASALT_GDP4=1` if speed matters more than the last bit of accuracy.
 - **Accuracy first:** leave both switches off.
 
@@ -38,6 +40,8 @@ Total tok/s over all users. Sampled at temperature 0.6, top-p 0.95, top-k 20, wi
 
 The one-user rows already include the filtered head and the hand-off change, and neither batch change applies to them.
 
+These figures were measured before the limit of 256 tokens a step. With it, 64 users got 2,779 tok/s on the same test, 1.5% less, which may be variation between runs. Structured output with 64 users went from 3,320 to 3,462 tok/s.
+
 ### Many users, longer chats
 
 64 users with about 4,100 tokens of context each:
@@ -47,6 +51,22 @@ The one-user rows already include the filtered head and the hand-off change, and
 | Before the tensor cores and the grouped search | 1,992 |
 | With the tensor cores | 2,332 |
 | With both | **2,821** (+42%) |
+
+### Three cards in pool mode, 192 users
+
+One engine per card with 64 users each (`"gpu-mode": "pool"`, `"pool-spread": true`) and `BASALT_BATCH_TENSOR=1`. Each test ran for 60 seconds after a 20-second warm-up. The prompts are the benchmark's own three, varied so that no two of the 192 users start with the same one. Same sampling as above, answers of at most 1,500 tokens, new requests arriving throughout.
+
+| Test | Total tok/s | Per card | Per user | Drafts accepted |
+|---|---:|---:|---:|---:|
+| Prose | **8,211** | 2,737 | 42.8 | 69% |
+| Conversation | **7,976** | 2,659 | 41.5 | 74% |
+| Structured (JSON) | **10,069** | 3,356 | 52.4 | 92% |
+
+The totals are calculated from the timing of every finished answer, which may read about 1% high. There were no errors in 1,832 answers.
+
+![Basalt's dashboard during the structured test: 11,493.5 tok/s over the last 2 seconds, 192 of 192 slots busy](docs/assets/rtx-pro-6000-pool.png)
+
+*The dashboard during the structured test. It shows the last 2 seconds, so this is a peak; the 60-second average was 10,069 tok/s.*
 
 ### One user
 
@@ -97,6 +117,10 @@ Kernel times at 64 rows:
 
 Greedy output of 64 users was identical before and after each of these changes; for the search, with chats of about 1,500 to 6,000 tokens.
 
+### Batches of up to 256 tokens
+
+A batch step held at most 128 tokens, so with 64 users there was room for only one draft each. It now holds 256, enough for a full draft window (4 tokens) per user. Greedy output of 64 users was identical with both limits.
+
 ### Filtered output head (`BASALT_VHEAD=0` turns it off)
 
 With one slot, a 2-bit copy of the output head finds the likely tokens, and only the rows near the top are then scored exactly. Requests that need every score still get the exact head.
@@ -123,7 +147,7 @@ The input projections of the 32 DeltaProduct layers are converted from MXFP8 to 
 ## Limits
 
 - Tested on Mistral 5 Nano and one card type only.
-- The batch changes were tested with up to 64 users and about 6,000 tokens of context.
+- The batch changes were tested with up to 64 users per card and about 6,000 tokens of context.
 - The changed kernels have no unit tests of their own yet; they were checked by comparing whole outputs.
 - The switches are environment variables, which Basalt's contribution rules do not allow. They would have to change before going upstream.
 
