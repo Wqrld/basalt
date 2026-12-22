@@ -12,6 +12,7 @@
 #include "basalt/kernels/row_norm.hpp"
 #include "bench_mma_peak.hpp"
 #include "conv_prompt_parity.hpp"
+#include "batch_bench.hpp"
 #include "decode_bench.hpp"
 #include "kernel_test.hpp"
 #include "latent_parity.hpp"
@@ -844,6 +845,15 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("mistral5_kernels_parity: no GPU\n");
         return 1;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--batch-bench") == 0) {
+        try {
+            batch_bench_detail::run_batch_bench();
+        } catch (const std::exception& e) {
+            std::printf("FAIL %s\n", e.what());
+            return 1;
+        }
+        return 0;
     }
     try {
         test_residual(expect);
