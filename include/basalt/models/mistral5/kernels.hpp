@@ -21,7 +21,7 @@ namespace basalt::models::mistral5 {
 constexpr int kRows = 16;            ///< ordinary window and per-session batch stride
 constexpr int kSoloRows = 2 * kRows; ///< a single session can use both record regions for one long window
 static_assert(kSoloRows <= 32);      // host and device pick buffers
-constexpr int kBatchCap = 128;       ///< rows of a batch window (every running slot's window side by side) at most
+constexpr int kBatchCap = 256;       ///< rows of a batch window (every running slot's window side by side) at most
 constexpr int kStreams = 3;          ///< residual streams
 constexpr int kSdsaHeadDim = 256;    ///< the sparse attention's head width (keys and values)
 constexpr int kSdsaMaxHeads = 16;    ///< its query heads
